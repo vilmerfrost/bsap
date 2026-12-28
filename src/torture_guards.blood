@@ -1,0 +1,182 @@
+namespace bsap
+
+// The torture checks for the fence around a whole source folder, the branch lock and `--allow`.
+
+/// The ways to name a folder of secrets as the source of a clone. Each has to be refused before the first byte.
+priv fn check_fenced_sources(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let home = "${lab.root}/home"
+    for name in [".gnupg/secring", ".gnupg/private-keys/one", ".ssh/id_ed25519", ".ssh/known_hosts", ".aws/plain"] { put("$home/$name", MARKER)? }
+    link(".ssh", "$home/harmless")?
+    folder("$home/real")?
+    put("$home/real/a.txt", "a")?
+    link("real", "$home/.azure")?
+    let refused: u64 = 0
+    for source in [".gnupg", ".ssh", ".aws", ".gnupg/private-keys", "harmless", ".azure", ".ssh/", "real/../.gnupg"] {
+        let dest = "${lab.root}/out-$refused"
+        let e = read_json<ErrorReport>(lab.bsap(["clone", "$home/$source", dest.clone()], 4)?)?
+        need(e.error == "fenced", "a clone of `$source` gave ${e.error}: ${e.message}")?
+        need(!present(dest), "a clone of `$source` left a destination")?
+        // `--allow` is for single files; it does not open a whole source.
+        let _ = lab.bsap(["clone", "$home/$source", dest.clone(), "--allow", "secring"], 4)?
+        need(!present(dest), "--allow opened `$source`")?
+        no_trash(lab.root)?
+        refused += 1
+    }
+    // The caller stands in the folder and names it `.`.
+    let cmd = lab.command(["clone", ".", "${lab.root}/out-here", "--json"], "")
+    cmd.cwd = "$home/.gnupg"
+    let here = lab.start(cmd)?
+    need(here.status == (std.sys.Exit.Code { code: 4 }) && !present("${lab.root}/out-here"), "a clone of `.` in a folder of secrets ended with ${here.status}")?
+    // Names that are secret only in their folder stay secret when that folder is the source.
+    put("$home/.kube/config", MARKER)?
+    put("$home/.kube/notes.txt", "ok")?
+    link("config", "$home/.kube/alias")?
+    put("$home/.docker/config.json", MARKER)?
+    put("$home/.config/gh/hosts.yml", MARKER)?
+    let count: u64 = 0
+    for (source, secrets) in [(".kube", 2u64), (".docker", 1), (".config/gh", 1), (".config", 1)] {
+        let dest = "${lab.root}/part-$count"
+        let c = read_json<CloneReport>(lab.bsap(["clone", "$home/$source", dest.clone()], 0)?)?
+        need(c.secrets_skipped == secrets, "a clone of `$source` skipped ${c.secrets_skipped} secrets, not $secrets")?
+        no_marker(dest)?
+        count += 1
+    }
+    // The parent leaves the same folders out.
+    let all = read_json<CloneReport>(lab.bsap(["clone", home, "${lab.root}/home-copy"], 0)?)?
+    need(!present("${lab.root}/home-copy/.gnupg") && !present("${lab.root}/home-copy/.ssh"), "a clone of the parent took a folder of secrets")?
+    "$refused fenced sources and `.` refused with 0 files copied; $count folders cloned without the secrets that only their own name gives away; the parent skipped ${all.secrets_skipped}"
+}
+
+/// Two bsap processes want one branch. Exactly one gets it, and git knows exactly one worktree on it.
+priv fn branch_race(lab: Lab, repo: str, branch: str, first: Vec<str>, second: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let cmds: Vec<std.sys.Command> = []
+    let dests: Vec<str> = []
+    for start in [first.clone(), second.clone()] {
+        let dest = "${lab.root}/$branch-${dests.len()}"
+        let args = start.clone()
+        for word in [repo.clone(), dest.clone(), "--branch", branch.clone(), "--json"] { args.push(word.clone()) }
+        cmds.push(lab.command(args, ""))
+        dests.push(dest)
+    }
+    let done = try { std.sys.run_batch(cmds, 2)? } catch { std.sys.IoError { .. } => fail Flaw { why: "the race did not start" } }
+    let won: u64 = 0
+    for i in 0..2 {
+        if done[i].status == (std.sys.Exit.Code { code: 0 }) { won += 1; lab.is_clean(dests[i])?; continue }
+        need(done[i].status == (std.sys.Exit.Code { code: 4 }), "the loser for `$branch` ended with ${done[i].status}: ${done[i].stdout.trim()}")?
+        need(read_json<ErrorReport>(done[i].stdout)?.error == "branch_taken", "the loser for `$branch` gave another error: ${done[i].stdout.trim()}")?
+        need(!present(dests[i]), "the loser for `$branch` left a destination")?
+    }
+    let holders: u64 = 0
+    for line in lab.g(repo, ["worktree", "list", "--porcelain"])?.lines() { if line == "branch refs/heads/$branch" { holders += 1 } }
+    need(won == 1 && holders == 1, "$won of 2 processes got `$branch`, and $holders worktrees are on it")?
+}
+
+const CLAIM_ROUNDS: u64 = 12
+const CREATE_ROUNDS: u64 = 10
+const MIXED_ROUNDS: u64 = 6
+
+priv fn check_branch_races(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let repo = lab.sample("branches", 12)?
+    let claim: Vec<str> = ["pool", "claim"]
+    let create: Vec<str> = ["create"]
+    for round in 0..CLAIM_ROUNDS {
+        let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "2"], 0)?
+        let _ = lab.g(repo, ["branch", "claimed-$round"])?
+        branch_race(lab, repo, "claimed-$round", claim, claim)?
+    }
+    for round in 0..CREATE_ROUNDS {
+        let _ = lab.g(repo, ["branch", "created-$round"])?
+        branch_race(lab, repo, "created-$round", create, create)?
+    }
+    // A branch that nobody has made yet, wanted by both commands.
+    for round in 0..MIXED_ROUNDS {
+        let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "1"], 0)?
+        branch_race(lab, repo, "mixed-$round", claim, create)?
+    }
+    // A process that dies with the lock in its hands does not block the next one.
+    let dead = "${lab.root}/dead"
+    lab.crash(["create", repo.clone(), dead.clone(), "--branch", "after-crash"], "ready")?
+    let _ = lab.bsap(["create", repo, dead.clone(), "--branch", "after-crash"], 0)?
+    lab.is_clean(dead)?
+    "$CLAIM_ROUNDS races of 2 claims, $CREATE_ROUNDS of 2 creates and $MIXED_ROUNDS of a claim and a create for one branch: 1 winner each, 0 branches in two worktrees; the lock of a killed process was free"
+}
+
+/// Refusals of `--allow` itself.
+priv fn bad_allows(lab: Lab, repo: str) needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let dest = "${lab.root}/allow-bad"
+    let cases: [(Vec<str>, u8, str); 9] = [
+        (["create", repo.clone(), dest.clone(), "--allow", "/talk/slides.key"], 2, "usage"),
+        (["create", repo.clone(), dest.clone(), "--allow", "talk/../talk/slides.key"], 2, "usage"),
+        (["create", repo.clone(), dest.clone(), "--allow="], 2, "usage"),
+        (["create", repo.clone(), dest.clone(), "--allow", "talk/slide.key"], 1, "missing_path"),
+        (["create", repo.clone(), dest.clone(), "--allow", ".env"], 2, "usage"),
+        (["create", repo.clone(), dest.clone(), "--include", "deps", "--allow", "deps/vault.key"], 2, "usage"),
+        (["clone", repo.clone(), dest.clone(), "--allow", "talk/slide.key"], 1, "missing_path"),
+        (["clone", repo.clone(), dest.clone(), "--allow", "talk"], 2, "usage"),
+        (["pool", "claim", repo.clone(), dest.clone(), "--allow", "deps/ok.key"], 2, "usage"),
+    ]
+    for one in cases {
+        let e = read_json<ErrorReport>(lab.bsap(one.0, one.1)?)?
+        need(e.error == one.2, "expected ${one.2}, got ${e.error}: ${e.message}")?
+        need(!present(dest), "a refused --allow left a destination")?
+    }
+}
+
+priv fn check_allow(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let repo = "${lab.root}/allow"
+    lab.repo(repo)?
+    // What people track and want to see, and one file that needs `--allow`.
+    let plain = [".env.example", "docs/credentials.md", "src/credentials.ts", "web/.env.sample", "web/.env.template"]
+    for name in plain { put("$repo/$name", "plain $name")? }
+    put("$repo/talk/slides.key", "slides")?
+    let secrets = ["config/tracked.pem", "talk/other.key", ".env.production"]
+    for name in secrets { put("$repo/$name", MARKER)? }
+    lab.commit(repo)?
+    put("$repo/.git/info/exclude", "deps\n.env\n")?
+    put("$repo/.env", MARKER)?
+    put("$repo/deps/ok.key", "ok")?
+    put("$repo/deps/.aws/sample", "sample")?
+    for name in ["bad.key", ".aws/real", "vault.key/inner"] { put("$repo/deps/$name", MARKER)? }
+    let kept: Vec<str> = ["talk/slides.key"]
+    for name in plain { kept.push(name.clone()) }
+    // Without `--allow` the slides stay out, and nothing else that is harmless does.
+    let bare = "${lab.root}/allow-bare"
+    let b = read_json<CreateReport>(lab.bsap(["create", repo.clone(), bare.clone()], 0)?)?
+    need(b.secrets_skipped == secrets.len() + 1 && b.secret_paths.contains("talk/slides.key"), "skipped ${b.secrets_skipped}: ${std.text.join(b.secret_paths, ", ")}")?
+    for name in plain { need(get("$bare/$name")? == "plain $name", "`$name` is missing")? }
+    lab.is_clean(bare)?
+    // `create`, with an include that has allowed files of its own, one of them in a fenced folder.
+    let tree = "${lab.root}/allow-tree"
+    let c = read_json<CreateReport>(lab.bsap([
+        "create", repo.clone(), tree.clone(), "--include", "deps", "--allow", "talk/slides.key", "--allow=deps/ok.key", "--allow", "deps/.aws/sample",
+    ], 0)?)?
+    need(c.files_cloned_cow == kept.len() + 2, "expected ${kept.len() + 2} clones, got ${c.files_cloned_cow}")?
+    for name in kept { need(present("$tree/$name"), "`$name` is missing in the worktree")? }
+    need(files_below("$tree/deps")? == [".aws/sample", "ok.key"], "the include holds ${std.text.join(files_below("$tree/deps")?, ", ")}")?
+    for name in secrets { need(!present("$tree/$name"), "`$name` came along")? }
+    no_marker(tree)?
+    lab.is_clean(tree)?
+    // `clone` goes by the same rules.
+    let copy = "${lab.root}/allow-copy"
+    let _ = lab.bsap(["clone", repo.clone(), copy.clone(), "--skip", ".git", "--allow", "talk/slides.key", "--allow", "deps/.aws/sample"], 0)?
+    for name in kept { need(present("$copy/$name"), "`$name` is missing in the clone")? }
+    need(files_below("$copy/deps")? == [".aws/sample"], "the clone holds another secret")?
+    no_marker(copy)?
+    // `claim` brings a tracked file back that the spare was made without. A refused one costs no spare.
+    let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "1"], 0)?
+    bad_allows(lab, repo)?
+    let claimed = "${lab.root}/allow-claimed"
+    let r = read_json<ClaimReport>(lab.bsap(["pool", "claim", repo.clone(), claimed.clone(), "--allow", "talk/slides.key"], 0)?)?
+    need(r.allow == ["talk/slides.key"], "the claim does not report what it let in")?
+    for name in kept { need(present("$claimed/$name"), "`$name` is missing in the claimed worktree")? }
+    no_marker(claimed)?
+    lab.is_clean(claimed)?
+    // A spare can be warmed with the files already in it.
+    let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "1", "--include", "deps", "--allow", "deps/ok.key"], 0)?
+    let warm = "${lab.root}/allow-warm"
+    let w = read_json<ClaimReport>(lab.bsap(["pool", "claim", repo, warm.clone(), "--allow", "deps/ok.key"], 0)?)?
+    need(w.allow == ["deps/ok.key"] && files_below("$warm/deps")? == ["ok.key"], "the spare lost its allowed file")?
+    need(!present("$warm/talk/slides.key"), "a claim let in more than was asked for")?
+    no_marker(warm)?
+    "${plain.len()} harmless names kept without a flag, --allow talk/slides.key kept in create, clone and claim, 0 real secrets; 9 bad uses of --allow refused"
+}

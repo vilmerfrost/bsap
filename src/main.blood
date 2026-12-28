@@ -1,0 +1,5 @@
+namespace bsap
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } { run(std.os.args())? }
+}

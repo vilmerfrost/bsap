@@ -1,0 +1,167 @@
+# bsap
+
+> **Inspired by [rtzll/sap](https://github.com/rtzll/sap)** by Christian Rotzoll (MIT), which showed that APFS clones make
+> git worktrees nearly free. `bsap` is an independent program in the same spirit, written from scratch on
+> `bcow` and `bsafe`. Its license is in [LICENSE](LICENSE), the notice of `sap` in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+
+Git worktrees and folder copies that share their disk blocks with the original until one side changes. Pure Blood
+`0.0.25`; no Python. macOS (APFS `clonefile`) and Linux (`FICLONE`).
+
+```sh
+bsap create . ../fix-login --branch fix/login --include node_modules
+bsap pool warm . --count 4 && bsap pool claim . ../agent-1 --branch agent/1
+bsap clone fixtures /tmp/run-1/fixtures
+```
+
+- **Whole or not at all.** Work happens in a staging folder beside the destination. One rename publishes it.
+- **Secrets stay.** `.env`, `*.pem`, `*.p12`, `credentials.json`, private keys and the other names that `bsafe` fences are
+  not cloned, also under a second hard link or behind a symbolic link. A folder such as `.gnupg` or `.ssh` is refused as a
+  source. `.env.example`, `src/credentials.ts` and `docs/credentials.md` do come along, and `--allow PATH` lets one more file in.
+- **One branch, one worktree.** Two `bsap` processes that want the same branch at the same moment never both get it.
+- **Right by content.** Each clone is hashed and compared with the commit. Uncommitted edits do not come along.
+- **Honest numbers.** Clones and byte copies are counted apart. Without copy-on-write bsap stops with status 5,
+  unless you pass `--allow-fallback`.
+
+## Build
+
+You need Blood `0.0.25`, a C11 compiler and Git 2.36 or newer. `bcow` and `bsafe` are Git dependencies at locked commits;
+see [Dependencies](#dependencies).
+
+```sh
+blood pkg fetch && blood build --release -o ./bsap
+```
+
+## Commands
+
+Every command takes `--json`. An unknown option is an error.
+
+| Command | What it does |
+|---|---|
+| `create <repo> <dest> [--branch NAME] [--from REF] [--include PATH]... [--allow PATH]...` | Makes a worktree |
+| `remove <worktree> [--force]` | Removes a linked worktree, keeps its branch. Git refuses one with changes unless `--force` |
+| `list <repo>` | All worktrees: `main`, `worktree` or `spare` |
+| `pool warm <repo> --count N [--include PATH]... [--allow PATH]...` | Fills the pool up to `N` spares for `HEAD` with these includes and allowed files |
+| `pool claim <repo> <dest> [--branch NAME] [--allow PATH]...` | Hands over one spare |
+| `pool status <repo>` | Spares that are ready, and spares for other commits |
+| `pool gc <repo> [--max-age-hours N]` | Removes what crashed runs left and spares of that age (default 168 hours) |
+| `clone <src> <dst> [--skip NAME]... [--allow PATH]...` | Clones any folder; no git needed |
+| `torture-check [--all] [--only N]` | The fifteen checks below |
+
+`create`, `pool warm` and `clone` also take `--allow-fallback` and `--keep-external-links`. The `pool` commands take
+`--pool-dir`; the default is `bsap-pool` in the shared `.git` folder.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Done |
+| 1 | Failed: git, a missing path, a system error |
+| 2 | Wrong usage |
+| 3 | No spare for `HEAD` in the pool |
+| 4 | Refused: the destination exists, a secret or a folder of secrets was named, the branch is taken, another volume |
+| 5 | No copy-on-write here |
+
+With `--json` an error is `{"ok":false,"error":"<code>","message":"...","exit":N}` on standard output.
+
+`create --json` reports `files_cloned_cow`, `files_copied_fallback`, `files_written_by_git`, `secrets_skipped`, `elapsed_ms`,
+`cow_supported`, `worktree_path`, `branch` and `base`, and names up to 50 skipped secrets and refused links.
+
+## What ends up in a worktree
+
+- **Tracked files** come as clones when the source has the bytes of the commit. Git writes the rest: files you have edited,
+  files missing in the source, symbolic links, and every file with a `filter` attribute such as Git LFS.
+- **Branch.** `--branch` makes a branch without upstream at `--from` or `HEAD`, or checks out an existing one that no
+  worktree has. Without `--branch` the worktree has a detached `HEAD`.
+- **`--include`** copies ignored files or folders from the source as they are now. Naming a secret itself is refused.
+- **Tracked secrets** are left out and marked `skip-worktree`, so `git status` stays clean. Use `--allow` to get one, or later
+  in the worktree: `git update-index --no-skip-worktree -- PATH && git checkout -- PATH`.
+- **Symbolic links** in includes and `clone` are kept when they are relative and stay inside. Links that lead outside are left
+  out and counted in `links_refused`. `--keep-external-links` keeps absolute ones, except those that lead back into the source
+  or to a secret. A Python `.venv` needs this for its interpreter, and its scripts still name the old folder.
+- **Submodules** stay empty and are reported. Sparse checkouts stay sparse.
+- **Hooks** do not run.
+
+`clone` keeps permission bits and leaves out sockets, devices and `.git` files that point at another worktree by an absolute path.
+
+## What counts as a secret
+
+The names that `bsafe` fences, in any case and at any depth. `bsap` turns on its `allow_env_examples`, so `.env.example`,
+`.env.sample` and `.env.template` come along. Every report counts what was left out in `secrets_skipped`.
+
+```sh
+bsap create . ../deck --branch deck --allow talk/slides.key
+```
+
+- **`--allow PATH`** lets one file in although its name is fenced. Give the exact path from the top of the source, case included,
+  and repeat the option for more files. It takes no folders and no patterns. A path that would change nothing is an error.
+- In `create` and `pool warm` the file is tracked, or lies in an `--include`. `pool claim` writes a tracked file from the commit; a file
+  from an include has to be allowed when the pool is warmed. A spare keeps what it was warmed with, and `claim --json` lists it in `allow`.
+- **`clone` looks at its source too.** It refuses a folder of secrets, one inside such a folder, and a link to one, before it copies
+  anything; `--allow` does not change that. `config` is left out of a clone of `.kube`, as it is in a clone of the folder above.
+
+## The pool
+
+A spare is a finished worktree at `HEAD`, locked against `git worktree prune`. `claim` holds the pool lock only while it moves
+one spare out with a rename, so two callers never get the same one. A claim needs a spare for the current `HEAD`: warm the
+pool again after a commit. A claim cannot leave its volume; put `--pool-dir` on the volume of the destinations.
+
+With `--branch`, `create` and `claim` also hold one branch lock for the whole repository, from the first look at the branch until
+the worktree is in place. The others wait up to 30 seconds and then find the branch taken. The kernel drops the lock when its
+process ends, so a crash leaves no stale lock. Git itself does not know this lock: `git worktree add` can still race with `bsap`.
+
+After a crash the next `create`, `claim`, `remove` or `gc` in that repository cleans up; `clone` does so for its destination
+folder. A lock file held by the running process tells a live setup from a dead one. If the process died after the rename,
+the worktree is complete and only its lock is taken off. A branch made just before a crash can stay; the same command uses it again.
+
+## Speed
+
+One Mac with an M5 and 10 cores, macOS 27, Git 2.98. One machine, not a benchmark suite.
+
+| Repository | `bsap create` | `git worktree add` | `bsap pool claim` |
+|---|---:|---:|---:|
+| 1,536 files, 384 MB | 0.20 to 0.25 s | 0.38 to 0.55 s | 14 ms |
+| 15,000 files, 0.7 MB | 2.0 to 2.3 s | 0.7 to 0.8 s | 16 ms |
+
+**With many tiny files git is faster**: opening each path without following links costs more than the bytes. There bsap
+saves disk space, and the pool saves the waiting. On an APFS volume of its own a clone of 10 MiB took 52 KiB, a byte copy
+10,304 KiB (torture check 12).
+
+## Limits
+
+- The checks look at names and at the moment of the copy. A secret under a harmless name is cloned.
+- `create` and `pool` judge paths from the top of the repository. The folders above the repository do not count.
+- Use a quiet source for `--include` and `clone`: files are cloned one after the other. A file that is swapped meanwhile fails the run.
+- Owners, ACLs and special mode bits are not promised.
+- Tested on macOS with APFS and HFS+. **The Linux paths have not been run yet.** Windows is not supported.
+
+## Torture checks
+
+`./bsap torture-check --all` runs the built program against real repositories, processes and disk images. A check that
+cannot run counts as failed.
+
+1. Native clones, no byte copies
+2. Strict mode on a volume without clones
+3. Edits on both sides stay apart, also one that keeps its size and time
+4. Byte fallback
+5. Links that escape, and a folder that changes places with a link, atomically and all the time, during 20 clones
+6. `SIGKILL` at 10 points of `create`, `claim` and `clone`
+7. Races of claims for the same spare
+8. Case and Unicode in names
+9. Submodules, line endings and filters
+10. Secrets in includes, in the commit, and under other names
+11. Refusals, other volumes, and six creates for one place
+12. Disk use, measured on a fresh APFS volume
+13. Folders of secrets as the source of a clone, by name, through a link and as `.`
+14. 28 races of two processes for one branch: `claim`, `create`, and one of each
+15. Harmless names that look like secrets, and `--allow`
+
+## Dependencies
+
+Both are `.Git` dependencies in `package.blood`, limited to `caps: [.Fs]`, with their content hash in `package.lock`.
+
+| Package | Commit | For |
+|---|---|---|
+| `bcow` | `d43af3c70d11a5d80111ce1fc1ad0a3961a1e5bf` | The clone of one file; has a small C part (`allow_ffi: true`) |
+| `bsafe` | `10988f99c004e7c8da0618a0b8f459b707205534` | The names of secrets, and paths without links |
+
+To build from other places, change `url` in `package.blood` and run `blood pkg lock`.
+
+MIT license.

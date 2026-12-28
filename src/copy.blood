@@ -1,0 +1,386 @@
+namespace bsap
+
+// The fenced copy. Every name goes through `bsafe` before `bcow` sees it, and `bcow` opens each folder of a
+// path without following links. A folder that is swapped for a link in between makes the copy fail.
+
+/// How many refused paths a report lists by name. The counts are always complete.
+const LISTED: u64 = 50
+
+pub struct CopyRules {
+    /// Names that are left out: an exact name at any depth, or an exact path from the root.
+    pub skip: Vec<str> = [],
+    /// Files that pass although their name is fenced: exact paths from the root, as `--allow` gives them.
+    pub allow: Vec<str> = [],
+    /// The path of the root itself when its own name counts too, because some names are secret only in their folder.
+    pub above: str = "",
+    pub allow_fallback: bool = false,
+    /// Recreates links to places outside the root, such as the interpreter of a Python environment.
+    pub keep_external_links: bool = false,
+    /// Leaves out everything named `.git`, and what the destination already has.
+    pub into_worktree: bool = false,
+}
+
+pub struct CopyCount {
+    pub files_cloned_cow: u64 = 0,
+    pub files_copied_fallback: u64 = 0,
+    pub bytes_logical: u64 = 0,
+    pub links_created: u64 = 0,
+    pub links_refused: u64 = 0,
+    pub secrets_skipped: u64 = 0,
+    /// Sockets, devices, names that are not UTF-8, and `.git` pointers of another worktree.
+    pub others_skipped: u64 = 0,
+    pub secret_paths: Vec<str> = [],
+    pub refused_links: Vec<str> = [],
+}
+
+pub fn CopyCount.file(mut c: CopyCount, native: bool, size: u64) {
+    if native { c.files_cloned_cow += 1 } else { c.files_copied_fallback += 1 }
+    c.bytes_logical += size
+}
+
+pub fn CopyCount.secret(mut c: CopyCount, rel: str) {
+    c.secrets_skipped += 1
+    if c.secret_paths.len() < LISTED { c.secret_paths.push(rel.clone()) }
+}
+
+priv fn CopyCount.refuse_link(mut c: CopyCount, rel: str) {
+    c.links_refused += 1
+    if c.refused_links.len() < LISTED { c.refused_links.push(rel.clone()) }
+}
+
+/// The fence of bsap: every name that `bsafe` knows, without the environment examples and the exact paths in `allow`.
+pub fn policy(allow: Vec<str>) -> bsafe.fence.FencePolicy {
+    bsafe.fence.FencePolicy { allow_env_examples: true, allow_exact_paths: allow.clone() }
+}
+
+pub fn denied(rel: str, allow: Vec<str>) -> Option<str> {
+    if bsafe.fence.check_path(policy(allow), rel) is .Deny { reason } { .Some(reason.clone()) } else { .None }
+}
+
+/// Whether an allowed path lies below the folder `rel`. A fenced folder is entered for that path alone:
+/// everything else in it is still refused by its own full path.
+pub fn leads_to_allowed(rel: str, allow: Vec<str>) -> bool {
+    for path in allow { if path.starts_with("$rel/") { return true } }
+    false
+}
+
+/// The policy to look at a folder that is entered on purpose. The caller has to make sure that no link was followed.
+pub fn policy_for_folder(rel: str, allow: Vec<str>) -> bsafe.fence.FencePolicy {
+    let open = allow.clone()
+    open.push(rel.clone())
+    policy(open)
+}
+
+/// A path as `--include` and `--allow` take it: below the source, in its shortest form.
+pub fn check_plain(option: str, path: str) fails { BsapError } {
+    if path.is_empty() || path == "." || path == ".." || path.starts_with("../") || path.starts_with("/") || path != std.path.normalize(path) {
+        fail .Usage { why: "$option takes a plain path below the source, not `$path`" }
+    }
+}
+
+/// Why `rel` may not be copied, with the name of the root in mind.
+pub fn CopyRules.denied(r: CopyRules, rel: str) -> Option<str> {
+    if denied(rel, r.allow) is .Some(why) { return .Some(why.clone()) }
+    if r.above.is_empty() || r.allow.contains(rel) { return .None }
+    denied("${r.above}/$rel", [])
+}
+
+pub fn cow_failure(e: bcow.CowError, path: str) -> BsapError {
+    match e {
+        .Unsupported => BsapError.Unsupported { why: "the volume refused a clone" },
+        .NotFound => BsapError.MissingPath { path: path.clone() },
+        .AlreadyExists => BsapError.DestExists { path: path.clone() },
+        .Symlink | .InvalidPath => BsapError.Io { step: "clone", path: path.clone(), why: "a folder on the way is a link" },
+        .Io { code } => BsapError.Io { step: "clone", path: path.clone(), why: "system error $code" },
+    }
+}
+
+/// Whether files in `from` can be cloned into the folder `to`: a real clone in `to`, and one volume for both.
+pub fn can_clone(from: str, to: str) -> bool needs { std.os.Libc, bcow.CowSys, std.sys.Fs } {
+    one_volume(from, to) && bcow.probe_cow_support(to)
+}
+
+pub fn one_volume(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let first = try std.sys.Fs.lstat(a)
+    let second = try std.sys.Fs.lstat(b)
+    match (first, second) { (.Ok(x), .Ok(y)) => x.dev == y.dev, _ => false }
+}
+
+/// Whether the place `text` leads to, taken from the folder of `rel`, stays below the root by name alone.
+priv fn link_place(rel: str, text: str) -> Option<str> {
+    if text.starts_with("/") { return .None }
+    let place = std.path.normalize(std.path.join(std.path.parent(rel) ?? "", text))
+    if place == ".." || place.starts_with("../") { .None } else { .Some(place) }
+}
+
+@derive(Copy)
+enum LinkChoice { Keep, Refuse, Secret }
+
+priv fn judge_link(root: str, rel: str, text: str, rules: CopyRules) -> LinkChoice needs { std.sys.Fs } {
+    if link_place(rel, text) is .Some(place) {
+        if rules.denied(place) is .Some(_) { return .Secret }
+        return try {
+            let at = bsafe.pinned.resolve_safe(policy(rules.allow), root, rel)?
+            if !at.rel.is_empty() && rules.denied(at.rel) is .Some(_) { LinkChoice.Secret } else { LinkChoice.Keep }
+        } catch {
+            bsafe.pinned.PinnedError.Fenced { .. } => .Secret,
+            // A dangling link is no more than its text, and that stays below the root.
+            bsafe.pinned.PinnedError.NotFound => .Keep,
+            bsafe.pinned.PinnedError.Escapes | bsafe.pinned.PinnedError.BadPath { .. } | bsafe.pinned.PinnedError.BadRoot
+            | bsafe.pinned.PinnedError.NotRegular | bsafe.pinned.PinnedError.HardLinked { .. }
+            | bsafe.pinned.PinnedError.TooLarge { .. } | bsafe.pinned.PinnedError.Changed | bsafe.pinned.PinnedError.Io { .. } => .Refuse,
+        }
+    }
+    // Only an absolute link means the same thing in the copy, and only one that does not lead back here.
+    if !rules.keep_external_links || !text.starts_with("/") { return .Refuse }
+    let end = std.sys.Fs.resolve(text) ?? ""
+    if end.is_empty() || end == root || end.starts_with("$root/") || text.starts_with("$root/") { return .Refuse }
+    // `--allow` names places below the root only.
+    if denied(text, []) is .Some(_) || denied(end, []) is .Some(_) { return .Secret }
+    .Keep
+}
+
+priv fn copy_link(root: str, rel: str, dest: str, rules: CopyRules, mut count: CopyCount) needs { std.sys.Fs } fails { BsapError } {
+    let text = try { std.sys.Fs.read_link("$root/$rel")? } catch {
+        std.sys.IoError { path: _, kind } => fail io_failure("read the link", rel, kind)
+    }
+    match judge_link(root, rel, text, rules) {
+        .Secret => count.secret(rel),
+        .Refuse => count.refuse_link(rel),
+        .Keep => {
+            try { std.sys.Fs.symlink(text, "$dest/$rel")?; count.links_created += 1 } catch {
+                std.sys.IoError { path: _, kind } => {
+                    if !(rules.into_worktree && kind is .Exists) { fail io_failure("link", rel, kind) }
+                },
+            }
+        },
+    }
+}
+
+/// What became of one file.
+pub enum Outcome {
+    Done { native: bool, size: u64 },
+    Secret,
+    /// The destination has the name already.
+    Taken,
+    /// Gone, no longer a file, or reached through a link.
+    Moved { why: str },
+    Stopped { error: BsapError },
+}
+
+const TILE: u64 = 32
+
+priv fn clone_checked(fence: bsafe.fence.FencePolicy, root: str, rel: str, dest: str, allow_fallback: bool) -> Outcome needs { std.os.Libc, bcow.CowSys, std.sys.Fs } {
+    try {
+        let at = bsafe.pinned.resolve_safe(fence, root, rel)?
+        // With no link on the way the path leads to itself.
+        if at.rel != rel || !(at.stat.kind is .File) { return .Moved { why: "it changed during the copy" } }
+        let mode = bcow.clone_file("$root/$rel", "$dest/$rel", allow_fallback)?
+        Outcome.Done { native: mode is .NativeCow, size: at.stat.len }
+    } catch {
+        bsafe.pinned.PinnedError.Fenced { .. } => .Secret,
+        bcow.CowError.AlreadyExists => .Taken,
+        bcow.CowError.NotFound | bcow.CowError.Symlink | bcow.CowError.InvalidPath => .Moved { why: "it changed during the copy" },
+        bcow.CowError.Unsupported => .Stopped { error: cow_failure(.Unsupported, rel) },
+        bcow.CowError.Io { code } => .Stopped { error: cow_failure(bcow.CowError.Io { code }, rel) },
+        e => .Moved { why: e.message() },
+    }
+}
+
+/// Clones regular files on all cores. Each one passes the fence and is resolved right before its clone. The
+/// folders in `dest` have to be there. Answers come in the order of `rels`.
+pub fn clone_many(fence: bsafe.fence.FencePolicy, root: str, rels: Vec<str>, dest: str, allow_fallback: bool) -> Vec<Outcome>
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.tasks.Tasks }
+{
+    std.tasks.par_map_dynamic(rels, TILE, { rel => clone_checked(fence, root, rel, dest, allow_fallback) })
+}
+
+/// A `.git` file with an absolute path belongs to one worktree; a second one would share its index.
+priv fn foreign_pointer(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    let file = try bsafe.pinned.read_file_safe(policy([]), root, rel, 8192)
+    match file {
+        .Ok(f) => std.sys.decode_utf8_lossy(f.bytes).starts_with("gitdir: /"),
+        .Err(_) => true,
+    }
+}
+
+priv struct Pending { rel: str, id: Option<std.sys.FileId> }
+
+priv struct Walk {
+    folders: Vec<str>,
+    /// Permission bits to set once the folders are full, because some are read-only.
+    modes: Vec<(str, u32)>,
+    /// Files wait until every secret has been seen: a hard link may be another name of one.
+    files: Vec<Pending>,
+    secrets: Vec<Option<std.sys.FileId>>,
+}
+
+priv fn visit(root: str, rel: str, dest: str, rules: CopyRules, mut walk: Walk, mut count: CopyCount)
+    needs { std.sys.Fs } fails { BsapError }
+{
+    let leaf = std.path.file_name(rel) ?? ""
+    if rules.skip.contains(leaf) || rules.skip.contains(rel) { return }
+    if rules.into_worktree && leaf == ".git" { count.others_skipped += 1; return }
+    let seen = try { std.sys.Fs.lstat("$root/$rel")? } catch { std.sys.IoError { path: _, kind } => fail io_failure("look at", rel, kind) }
+    if rules.denied(rel) is .Some(_) && !(seen.kind is .Dir && leads_to_allowed(rel, rules.allow)) {
+        count.secret(rel)
+        if seen.kind is .File { walk.secrets.push(seen.file_id()) }
+        return
+    }
+    if seen.kind is .Symlink { copy_link(root, rel, dest, rules, mut count)?; return }
+    if seen.kind is .Other { count.others_skipped += 1; return }
+    if seen.kind is .Dir {
+        let at = try { bsafe.pinned.resolve_safe(policy_for_folder(rel, rules.allow), root, rel)? } catch { e => fail .Io { step: "check", path: rel.clone(), why: e.message() }, }
+        if at.rel != rel || at.stat.file_id() != seen.file_id() { fail .Io { step: "check", path: rel.clone(), why: "it changed during the copy" } }
+        // A folder that git has already made keeps its mode.
+        let mine = !rules.into_worktree || !present("$dest/$rel")
+        make_dirs("$dest/$rel")?
+        if mine { walk.modes.push((rel.clone(), seen.mode.to_u32() & 511)) }
+        walk.folders.push(rel.clone())
+        return
+    }
+    if leaf == ".git" && foreign_pointer(root, rel) { count.others_skipped += 1; return }
+    walk.files.push(Pending { rel: rel.clone(), id: if seen.nlink > 1 && !rules.allow.contains(rel) { seen.file_id() } else { .None } })
+}
+
+priv fn set_mode(folder: str, mode: u32) needs { std.os.Libc } fails { BsapError } {
+    try {
+        let fd = std.os.DirFd.open_dir_nofollow(folder)?
+        defer std.os.DirFd.close_quiet(move fd)
+        std.os.fchmod(fd.raw_fd(), mode)?
+    } catch { std.os.Errno { code } => fail .Io { step: "set the mode of", path: folder.clone(), why: "system error $code" } }
+}
+
+/// Copies what stands at `start` below `root` to the same place below `dest`; an empty `start` is the whole
+/// root. The caller owns `dest`, a folder that nobody else writes to, and sets its mode.
+pub fn copy_fenced(root: str, start: str, dest: str, rules: CopyRules, mut count: CopyCount)
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.tasks.Tasks } fails { BsapError }
+{
+    let walk = Walk { folders: [], modes: [], files: [], secrets: [] }
+    if start.is_empty() { walk.folders.push("") } else { visit(root, start, dest, rules, mut walk, mut count)? }
+    while !walk.folders.is_empty() {
+        let folder = walk.folders.pop() ?? ""
+        let listing = try { std.sys.Fs.list_lossless(if folder.is_empty() { root } else { "$root/$folder" })? } catch {
+            std.sys.IoError { path: _, kind } => fail io_failure("list", folder, kind)
+        }
+        count.others_skipped += listing.invalid.len()
+        for entry in listing.entries {
+            let rel = if folder.is_empty() { entry.name.clone() } else { "$folder/${entry.name}" }
+            visit(root, rel, dest, rules, mut walk, mut count)?
+        }
+    }
+    let rels: Vec<str> = []
+    for file in walk.files {
+        if file.id is .Some(_) && walk.secrets.contains(file.id) { count.secret(file.rel) } else { rels.push(file.rel.clone()) }
+    }
+    let done = clone_many(policy(rules.allow), root, rels, dest, rules.allow_fallback)
+    for i in 0..rels.len() {
+        match done[i] {
+            .Done { native, size } => count.file(native, size),
+            .Secret => count.secret(rels[i]),
+            .Taken => if !rules.into_worktree { fail .DestExists { path: rels[i].clone() } },
+            .Moved { why } => fail .Io { step: "clone", path: rels[i].clone(), why: why.clone() },
+            .Stopped { error } => fail error.clone(),
+        }
+    }
+    let left = walk.modes.len()
+    while left > 0 {
+        left -= 1
+        let folder = walk.modes[left].0.clone()
+        set_mode("$dest/$folder", walk.modes[left].1)?
+    }
+}
+
+pub struct CloneAsk {
+    pub from: str,
+    pub to: str,
+    pub rules: CopyRules,
+}
+
+/// The absolute path of something that does not exist yet, without links in the folders above it.
+pub fn fresh_path(path: str) -> str needs { std.sys.Fs } fails { BsapError } {
+    let plain = std.path.normalize(path)
+    let leaf = std.path.file_name(plain) catch { NotFound { .. } => fail .BadDest { why: "`$path` is no name for a new folder" } }
+    let up = std.path.parent(plain) ?? ""
+    let folder = try { std.sys.Fs.resolve(if up.is_empty() { "." } else { up })? } catch {
+        std.sys.IoError { .. } => fail .MissingPath { path: up }
+    }
+    if !(std.sys.Fs.exists(folder) ?? false) { fail .MissingPath { path: up } }
+    let full = std.path.join(folder, leaf)
+    if present(full) { fail .DestExists { path: path.clone() } }
+    full
+}
+
+/// The last step of every setup: one rename. An existing destination is refused.
+pub fn publish(from: str, to: str) needs { std.sys.Fs } fails { BsapError } {
+    if present(to) { fail .DestExists { path: to.clone() } }
+    try { std.sys.Fs.rename(from, to)? } catch {
+        std.sys.IoError { path: _, kind } => fail match kind {
+            .NotEmpty | .Exists | .NotDir => BsapError.DestExists { path: to.clone() },
+            .Other { code } if code == std.os.EXDEV => BsapError.BadDest { why: "`$to` is on another volume" },
+            _ => io_failure("publish", to, kind),
+        }
+    }
+}
+
+priv fn fill_clone(g: Git, ask: CloneAsk, from: str, to: str, setup: Setup, mut count: CopyCount) -> bool
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { BsapError }
+{
+    let rules = ask.rules.clone()
+    rules.above = from.clone()
+    let native = can_clone(from, setup.dir)
+    if !native && !ask.rules.allow_fallback { fail .Unsupported { why: "no clones from `${ask.from}` to `${ask.to}`" } }
+    let tree = "${setup.dir}/tree"
+    make_dirs(tree)?
+    g.step("staging")
+    copy_fenced(from, "", tree, rules, mut count)?
+    g.step("ready")
+    let mode = try { std.sys.Fs.lstat(from)?.mode.to_u32() & 511 } catch { std.sys.IoError { path: _, kind } => fail io_failure("look at", from, kind) }
+    // macOS does not move a folder that its owner cannot write to, so that mode has to wait.
+    let writable = (mode & 128) != 0
+    if writable { set_mode(tree, mode)? }
+    publish(tree, to)?
+    if !writable { set_mode(to, mode)? }
+    native
+}
+
+/// Fails when the folder to clone, or one above it, is a place for secrets, under the name the caller gave or the
+/// one it leads to. Its files would pass one by one, because their paths start below it.
+priv fn check_source(asked: str, from: str) fails { BsapError } {
+    for path in [asked.clone(), from.clone()] {
+        if denied(path, []) is .Some(reason) { fail .Fenced { path: asked.clone(), reason: reason.clone() } }
+    }
+}
+
+/// Each `--allow` of a clone has to name something in the source that is no folder.
+priv fn check_clone_allows(from: str, allow: Vec<str>) needs { std.sys.Fs } fails { BsapError } {
+    for path in allow {
+        check_plain("--allow", path)?
+        let seen = try { std.sys.Fs.lstat("$from/$path")? } catch { std.sys.IoError { .. } => fail .MissingPath { path: path.clone() } }
+        if seen.kind is .Dir { fail .Usage { why: "--allow names one file, and `$path` is a folder" } }
+    }
+}
+
+/// Clones a folder. The destination appears complete or not at all.
+pub fn clone_folder(g: Git, ask: CloneAsk) -> (CopyCount, bool, str)
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { BsapError }
+{
+    let from = try { std.sys.Fs.resolve(ask.from)? } catch { std.sys.IoError { .. } => fail .MissingPath { path: ask.from.clone() } }
+    check_source(ask.from, from)?
+    let kind = try { std.sys.Fs.lstat(from)?.kind } catch { std.sys.IoError { .. } => fail .MissingPath { path: ask.from.clone() } }
+    if !(kind is .Dir) { fail .BadDest { why: "`${ask.from}` is not a folder" } }
+    check_clone_allows(from, ask.rules.allow)?
+    let to = fresh_path(ask.to)?
+    if to.starts_with("$from/") || from == "/" { fail .BadDest { why: "the destination lies inside the source" } }
+    let beside = std.path.parent(to) ?? "/"
+    let _ = sweep_clones(beside)?
+    let setup = Setup.plan(.None, beside)?
+    let fd = setup.start()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let count = CopyCount {}
+    let done = try fill_clone(g, ask, from, to, setup, mut count)
+    let ended = try setup.settle(.None, mut Swept { setups_removed: 0, worktrees_finished: 0 })
+    let native = done?
+    ended?
+    (count, native, to)
+}

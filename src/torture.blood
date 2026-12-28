@@ -1,0 +1,556 @@
+namespace bsap
+
+// `bsap torture-check`: fifteen ways to break a worktree tool. A check that cannot run here fails; it never
+// counts as passed.
+
+/// Made up, and searched for in every copy that must not hold a secret.
+const MARKER: str = "bsap-made-up-secret"
+
+@derive(std.Json)
+pub struct CheckRow { pub number: u64, pub name: str, pub passed: bool, pub detail: str, pub elapsed_ms: u64 }
+
+@derive(std.Json)
+pub struct TortureReport { pub ok: bool, pub passed: u64, pub total: u64, pub checks: Vec<CheckRow> }
+
+const NAMES: [str; 15] = [
+    "native copy-on-write clones",
+    "strict mode never fakes a clone",
+    "edits stay on their side",
+    "byte fallback where clones are missing",
+    "links and swapped folders cannot escape",
+    "a crash leaves nothing half installed",
+    "a spare is claimed once",
+    "names keep their case and Unicode form",
+    "submodules, attributes and filters",
+    "secrets are never cloned",
+    "clean refusals without leftovers",
+    "measured disk savings",
+    "a folder of secrets is no source",
+    "one branch, one worktree",
+    "harmless names and --allow",
+]
+
+priv fn check_native(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let repo = lab.sample("native", 60)?
+    put("$repo/deps/lib/a.js", "a")?
+    put("$repo/.git/info/exclude", "deps\n")?
+    let dest = "${lab.root}/native-tree"
+    let r = read_json<CreateReport>(lab.bsap(["create", repo, dest.clone(), "--branch", "work", "--include", "deps"], 0)?)?
+    need(r.cow_supported && r.files_cloned_cow == 61, "expected 61 clones, got ${r.files_cloned_cow}")?
+    need(r.files_copied_fallback == 0, "${r.files_copied_fallback} files were copied")?
+    need(r.files_written_by_git == 0, "git had to write ${r.files_written_by_git} files")?
+    need(r.branch == "work" && lab.g(dest, ["symbolic-ref", "--short", "HEAD"])?.trim() == "work", "the branch is wrong")?
+    lab.is_clean(dest)?
+    need(files_below("$dest/deps")? == ["lib/a.js"], "the include is missing")?
+    "files_cloned_cow=${r.files_cloned_cow} files_copied_fallback=0 in ${r.elapsed_ms} ms"
+}
+
+priv fn strict_on(lab: Lab, place: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let repo = lab.sample("strict", 5)?
+    let e = read_json<ErrorReport>(lab.bsap(["clone", "$repo/src", "$place/copy"], 5)?)?
+    need(e.error == "cow_unsupported", "wrong error: ${e.error}")?
+    let _ = lab.bsap(["create", repo.clone(), "$place/tree", "--branch", "strict"], 5)?
+    // Source and destination on the same volume, so that only the missing clone support is left as a reason.
+    put("$place/here/a.txt", "a")?
+    let _ = lab.bsap(["clone", "$place/here", "$place/there"], 5)?
+    need(!present("$place/copy") && !present("$place/tree") && !present("$place/there"), "a refused clone left a destination")?
+    no_trash(place)?
+    need(lab.g(repo, ["branch", "--list", "strict"])?.is_empty(), "a refused create left its branch")?
+    need(names("$repo/.git/bsap-pool/journal")?.is_empty(), "a refused create left its lock file")?
+    let r = read_json<CloneReport>(lab.bsap(["clone", "$repo/src", "${lab.root}/strict-copy"], 0)?)?
+    need(r.files_cloned_cow == 5 && r.files_copied_fallback == 0, "strict mode did not clone on this volume")?
+    "exit 5 without copy-on-write, 5 of 5 native clones with it"
+}
+
+priv fn check_strict(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let v = lab.volume("strict", "HFS+", 20)?
+    defer Volume.close(move v, lab)?
+    strict_on(lab, v.path())?
+}
+
+priv fn check_isolation(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let repo = lab.sample("isolated", 10)?
+    let dest = "${lab.root}/isolated-tree"
+    let _ = lab.bsap(["create", repo.clone(), dest.clone()], 0)?
+    scribble("$dest/src/part1/file1.txt", "TREE")?
+    need(get("$repo/src/part1/file1.txt")? == "file 1\n", "an edit in the worktree reached the source")?
+    scribble("$repo/src/part2/file2.txt", "REPO")?
+    need(get("$dest/src/part2/file2.txt")? == "file 2\n", "an edit in the source reached the worktree")?
+    need(lab.g(dest, ["diff", "--name-only"])?.trim() == "src/part1/file1.txt", "git sees other changes in the worktree")?
+    need(lab.g(repo, ["diff", "--name-only"])?.trim() == "src/part2/file2.txt", "git sees other changes in the source")?
+    // An edit that hides from a look at size and time: git calls the source clean, the bytes say otherwise.
+    let sly = "$repo/src/part3/file3.txt"
+    let times = try { std.sys.Fs.lstat(sly)? } catch { std.sys.IoError { .. } => fail Flaw { why: "cannot look at the file" } }
+    scribble(sly, "SLY!")?
+    try { std.sys.Fs.set_times(sly, .At(times.modified), .At(times.modified))? } catch { std.sys.IoError { .. } => fail Flaw { why: "cannot set the time" } }
+    // Uncommitted work in the source stays there.
+    let late = "${lab.root}/isolated-late"
+    let r = read_json<CreateReport>(lab.bsap(["create", repo, late.clone()], 0)?)?
+    need(r.files_written_by_git == 2 && get("$late/src/part2/file2.txt")? == "file 2\n", "an uncommitted edit was cloned")?
+    need(get("$late/src/part3/file3.txt")? == "file 3\n", "an edit with the old size and time was cloned")?
+    lab.is_clean(late)?
+    "in-place writes on both sides, uncommitted edits and one with its old size and time stayed apart"
+}
+
+priv fn fallback_on(lab: Lab, place: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let repo = lab.sample("fallback", 12)?
+    let dest = "$place/tree"
+    let r = read_json<CreateReport>(lab.bsap(["create", repo.clone(), dest.clone(), "--branch", "copied", "--allow-fallback"], 0)?)?
+    need(!r.cow_supported && r.files_cloned_cow == 0, "a copy was reported as a clone")?
+    need(r.files_copied_fallback == 12, "expected 12 copies, got ${r.files_copied_fallback}")?
+    lab.is_clean(dest)?
+    need(files_below("$dest/src")? == files_below("$repo/src")?, "files are missing")?
+    let c = read_json<CloneReport>(lab.bsap(["clone", "$dest/src", "$place/copy", "--allow-fallback"], 0)?)?
+    need(c.files_cloned_cow == 0 && c.files_copied_fallback == 12, "the folder copy was counted wrong")?
+    need(get("$place/copy/part3/file3.txt")? == "file 3\n", "the copy holds other bytes")?
+    no_trash(place)?
+    let _ = lab.bsap(["remove", dest], 0)?
+    "files_copied_fallback=12 files_cloned_cow=0, worktree clean"
+}
+
+priv fn check_fallback(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let v = lab.volume("fallback", "HFS+", 20)?
+    defer Volume.close(move v, lab)?
+    fallback_on(lab, v.path())?
+}
+
+/// Clones a folder again and again while it changes places with a link to `outside`. The exchange is atomic:
+/// the name leads somewhere at every moment, so nothing but the guards stops a clone from following it.
+priv fn swap_race(lab: Lab, from: str, outside: str) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let alias = "${lab.root}/alias"
+    link(outside, alias)?
+    let quiet = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let good: u64 = 0
+    let refused: u64 = 0
+    let swaps: u64 = 0
+    for i in 0..RACED_CLONES {
+        let copy = "${lab.root}/swap-copy$i"
+        let status = try {
+            let child = std.sys.spawn_io(lab.command(["clone", from.clone(), copy.clone()], ""), quiet)?
+            let turns: u64 = 0
+            let broken: Option<std.sys.IoError> = .None
+            while broken is .None && (try child.try_wait()) is .Ok(.None) {
+                match try std.sys.Fs.exchange("$from/data", alias) { .Ok(_) => turns += 1, .Err(e) => broken = .Some(e) }
+            }
+            let ended = std.sys.IoChild.close_exit(move child)?
+            if broken is .Some(e) { fail e.clone() }
+            // An even number of turns puts the folder back.
+            if turns % 2 == 1 { std.sys.Fs.exchange("$from/data", alias)? }
+            swaps += turns
+            ended
+        } catch { std.sys.IoError { path, kind } => fail Flaw { why: "the swap race stopped at $path: ${std.sys.IoKind.message(kind)}" } }
+        if status != (std.sys.Exit.Code { code: 0 }) {
+            refused += 1
+            need(!present(copy), "a refused clone left a destination")?
+            continue
+        }
+        good += 1
+        for file in files_below(copy)? { need(!get("$copy/$file")?.contains("OUTSIDE"), "a clone holds a file from outside")? }
+    }
+    (good, refused, swaps)
+}
+
+const RACED_CLONES: u64 = 20
+
+priv fn check_links(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let outside = "${lab.root}/outside"
+    put("$outside/part1/file1.txt", "OUTSIDE")?
+    put("$outside/inner.txt", "OUTSIDE")?
+    // A tracked folder that somebody has replaced with a link.
+    let repo = lab.sample("links", 14)?
+    move_to("$repo/src", "${lab.root}/links-moved")?
+    link(outside, "$repo/src")?
+    let dest = "${lab.root}/links-tree"
+    let r = read_json<CreateReport>(lab.bsap(["create", repo, dest.clone()], 0)?)?
+    need(r.files_cloned_cow == 0 && r.files_written_by_git == 14, "files were cloned through a link")?
+    need(get("$dest/src/part1/file1.txt")? == "file 1\n", "a file came from outside")?
+    lab.is_clean(dest)?
+    // Links inside a folder.
+    let from = "${lab.root}/linked"
+    put("$from/real/a.txt", "a")?
+    link("real/a.txt", "$from/inside")?
+    link("../outside/inner.txt", "$from/relative-escape")?
+    link("$outside/inner.txt", "$from/absolute-escape")?
+    link("$from/real/a.txt", "$from/back-to-source")?
+    link("../linked/real/a.txt", "$from/out-and-back")?
+    let c = read_json<CloneReport>(lab.bsap(["clone", from.clone(), "${lab.root}/linked-copy"], 0)?)?
+    need(c.links_created == 1 && c.links_refused == 4, "kept ${c.links_created} links and refused ${c.links_refused}")?
+    need(names("${lab.root}/linked-copy")? == ["inside", "real"], "a link that escapes was copied")?
+    let k = read_json<CloneReport>(lab.bsap(["clone", from, "${lab.root}/linked-kept", "--keep-external-links"], 0)?)?
+    need(k.links_created == 2 && !present("${lab.root}/linked-kept/back-to-source"), "a link back into the source was kept")?
+    let raced = "${lab.root}/raced"
+    for i in 0..600 { put("$raced/data/f$i.txt", "mine")?; put("$outside/f$i.txt", "OUTSIDE")? }
+    let (good, refused, swaps) = swap_race(lab, raced, outside)?
+    "4 of 5 links refused; folder exchanged with a link $swaps times during $RACED_CLONES clones: $good complete, $refused refused, 0 files from outside"
+}
+
+/// What has to hold after bsap was killed while it made `dest`.
+priv fn after_crash(lab: Lab, repo: str, dest: str, step: str, before: u64) needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let done = step == "published"
+    need(present(dest) == done, "after a crash at `$step` the destination is ${if done { "missing" } else { "there" }}")?
+    if done { lab.is_clean(dest)? }
+    let gc = read_json<GcReport>(lab.bsap(["pool", "gc", repo.clone()], 0)?)?
+    need(gc.setups_removed == 1, "gc found ${gc.setups_removed} crashed setups after `$step`")?
+    need(gc.worktrees_finished == (if done { 1 } else { 0 }), "gc finished ${gc.worktrees_finished} worktrees after `$step`")?
+    no_trash(lab.root)?
+    no_trash("$repo/.git/bsap-pool")?
+    let rows = read_json<ListReport>(lab.bsap(["list", repo.clone()], 0)?)?.worktrees
+    need(rows.len() == before + (if done { 1 } else { 0 }), "git still lists ${rows.len()} worktrees after `$step`")?
+    for row in rows { need(!row.locked && !row.missing, "a broken worktree is left after `$step`: ${row.path}")? }
+}
+
+priv fn check_crash(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Flaw } {
+    let repo = lab.sample("crash", 40)?
+    let count: u64 = 0
+    let trees: u64 = 1
+    for step in ["staging", "registered", "cloned", "ready", "published"] {
+        let dest = "${lab.root}/crash-$step"
+        let args: Vec<str> = ["create", repo.clone(), dest.clone(), "--branch", "crash-$step"]
+        lab.crash(args, step)?
+        after_crash(lab, repo, dest, step, trees)?
+        trees += 1
+        count += 1
+        // The same command works afterwards, with the same branch.
+        if step != "published" { let _ = lab.bsap(args, 0)?; lab.is_clean(dest)? }
+    }
+    for step in ["claimed", "ready", "published"] {
+        let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "1"], 0)?
+        let dest = "${lab.root}/crash-claim-$step"
+        lab.crash(["pool", "claim", repo.clone(), dest.clone(), "--branch", "claim-$step"], step)?
+        after_crash(lab, repo, dest, step, trees)?
+        if step == "published" { trees += 1 }
+        count += 1
+    }
+    for step in ["staging", "ready"] {
+        let dest = "${lab.root}/crash-clone-$step"
+        lab.crash(["clone", "$repo/src", dest.clone()], step)?
+        need(!present(dest), "a crashed clone left a destination")?
+        // The next clone beside it cleans up.
+        let _ = lab.bsap(["clone", "$repo/src", dest], 0)?
+        no_trash(lab.root)?
+        count += 1
+    }
+    // A setup that is still running must survive gc.
+    let live = try {
+        let setup = Setup.plan(.Some("$repo/.git"), lab.root)?
+        let fd = setup.start()?
+        defer std.sys.Fs.close_quiet(move fd)
+        let swept = sweep("$repo/.git")?
+        let kept = present(setup.dir) && swept.setups_removed == 0
+        setup.settle(.None, mut Swept { setups_removed: 0, worktrees_finished: 0 })?
+        kept
+    } catch { e => fail Flaw { why: e.message() } }
+    need(live, "gc removed a setup that was still running")?
+    "killed at $count points: each destination absent or complete, gc removed every leftover, a running setup was kept"
+}
+
+/// Runs `claimers` claims at once and gives how many won. Every other one has to report an empty pool.
+priv fn claim_race(lab: Lab, repo: str, round: str, claimers: u64) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let cmds: Vec<std.sys.Command> = []
+    for i in 0..claimers {
+        cmds.push(lab.command(["pool", "claim", repo.clone(), "${lab.root}/$round-$i", "--branch", "$round-$i", "--json"], ""))
+    }
+    let done = try { std.sys.run_batch(cmds, claimers)? } catch { std.sys.IoError { .. } => fail Flaw { why: "the claims did not start" } }
+    let won: u64 = 0
+    let folders = Set.new<str>()
+    for i in 0..claimers {
+        let dest = "${lab.root}/$round-$i"
+        if done[i].status == (std.sys.Exit.Code { code: 0 }) {
+            won += 1
+            lab.is_clean(dest)?
+            need(lab.g(dest, ["symbolic-ref", "--short", "HEAD"])?.trim() == "$round-$i", "a claimed worktree is on another branch")?
+            need(folders.insert(lab.g(dest, ["rev-parse", "--absolute-git-dir"])?), "two claims got the same spare")?
+            continue
+        }
+        need(done[i].status == (std.sys.Exit.Code { code: 3 }), "a losing claim ended with ${done[i].status}: ${done[i].stdout.trim()}")?
+        need(read_json<ErrorReport>(done[i].stdout)?.error == "pool_empty", "a losing claim gave another error")?
+        need(!present(dest), "a losing claim left a destination")?
+        need(lab.g(repo, ["branch", "--list", "$round-$i"])?.is_empty(), "a losing claim left its branch")?
+    }
+    won
+}
+
+priv fn check_claims(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let repo = lab.sample("claims", 20)?
+    for round in 0..12 {
+        let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "1"], 0)?
+        let won = claim_race(lab, repo, "pair$round", 2)?
+        need(won == 1, "$won of 2 claims got the only spare")?
+    }
+    let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "3"], 0)?
+    let won = claim_race(lab, repo, "crowd", 8)?
+    need(won == 3, "$won of 8 claims got 3 spares")?
+    let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "1"], 0)?
+    let r = read_json<ClaimReport>(lab.bsap(["pool", "claim", repo, "${lab.root}/claims-timed"], 0)?)?
+    "12 races of 2 claims for 1 spare: 1 winner each; 8 claims for 3 spares: 3 winners; a warm claim took ${r.elapsed_us / 1000}.${(r.elapsed_us / 100) % 10} ms"
+}
+
+priv fn check_names(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let repo = "${lab.root}/names"
+    lab.repo(repo)?
+    let odd = [
+        "UPPER.TXT", "MixedCase.txt", "with space.txt", " lead.txt", "quote\"s.txt", "tab\there.txt", "-dash.txt", "Stra\u{DF}e.txt",
+        "\u{E9}t\u{E9}.txt", "e\u{301}cole.txt", "\u{65E5}\u{672C}\u{8A9E}/\u{30D5}\u{30A1}\u{30A4}\u{30EB}.txt", "party \u{1F389}.txt",
+    ]
+    for name in odd { put("$repo/$name", name)? }
+    let _ = lab.g(repo, ["config", "core.precomposeunicode", "false"])?
+    lab.commit(repo)?
+    let dest = "${lab.root}/names-tree"
+    let r = read_json<CreateReport>(lab.bsap(["create", repo.clone(), dest.clone()], 0)?)?
+    need(r.files_cloned_cow == odd.len(), "only ${r.files_cloned_cow} of ${odd.len()} names were cloned")?
+    let kept = [name.clone() for name in files_below(dest)? if name != ".git"]
+    let want = [name.clone() for name in odd]
+    let sorted: Vec<str> = move want
+    sorted.sort()
+    need(kept == sorted, "names changed on the way")?
+    for name in odd { need(get("$dest/$name")? == name, "`$name` holds other bytes")? }
+    lab.is_clean(dest)?
+    // Two tracked names that a volume without case takes for one: the same outcome as git's own worktree.
+    let blob = lab.g(repo, ["rev-parse", "HEAD:UPPER.TXT"])?.trim().clone()
+    let _ = lab.g(repo, ["update-index", "--add", "--cacheinfo", "100644,$blob,upper.txt"])?
+    let _ = lab.g(repo, ["commit", "-q", "-m", "twins"])?
+    let _ = lab.bsap(["create", repo.clone(), "${lab.root}/twins-bsap"], 0)?
+    let _ = lab.g(repo, ["worktree", "add", "-q", "--detach", "${lab.root}/twins-git"])?
+    let ours = lab.g("${lab.root}/twins-bsap", ["status", "--porcelain"])?
+    need(ours == lab.g("${lab.root}/twins-git", ["status", "--porcelain"])?, "names that differ in case gave another state than git: $ours")?
+    "${odd.len()} names came through byte for byte; names that differ only in case end as with git"
+}
+
+priv fn check_filters(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let repo = "${lab.root}/filters"
+    lab.repo(repo)?
+    let _ = lab.g(repo, ["config", "filter.demo.clean", "sed s/working/stored/"])?
+    let _ = lab.g(repo, ["config", "filter.demo.smudge", "sed s/stored/working/"])?
+    let _ = lab.g(repo, ["config", "filter.demo.required", "true"])?
+    put("$repo/.gitattributes", "*.big filter=demo\n*.txt text eol=crlf\n")?
+    put("$repo/model.big", "working bytes\n")?
+    put("$repo/lines.txt", "one\r\ntwo\r\n")?
+    put("$repo/plain.md", "plain\n")?
+    lab.commit(repo)?
+    let head = lab.g(repo, ["rev-parse", "HEAD"])?.trim().clone()
+    let _ = lab.g(repo, ["update-index", "--add", "--cacheinfo", "160000,$head,vendor/sub"])?
+    put("$repo/vendor/sub/private.txt", "not part of the commit")?
+    let _ = lab.g(repo, ["commit", "-q", "-m", "submodule"])?
+    // A clone would bring this along: the filter hides it from git in the source.
+    put("$repo/model.big", "stored bytes\n")?
+    need(lab.g(repo, ["show", "HEAD:model.big"])? == "stored bytes\n", "the filter of this check does not work")?
+    let dest = "${lab.root}/filters-tree"
+    let r = read_json<CreateReport>(lab.bsap(["create", repo.clone(), dest.clone()], 0)?)?
+    need(r.filtered_files == 1 && r.submodules_empty == 1 && r.warnings.len() == 2, "filters or submodules were not reported")?
+    need(get("$dest/model.big")? == "working bytes\n", "a filtered file skipped its filter")?
+    need(get("$dest/lines.txt")? == "one\r\ntwo\r\n", "line endings changed")?
+    need(names("$dest/vendor/sub")?.is_empty(), "files of a submodule were cloned")?
+    lab.is_clean(dest)?
+    // A filter that fails must fail the worktree, not leave a file that is wrong.
+    let _ = lab.g(repo, ["config", "filter.demo.smudge", "false"])?
+    let broken = "${lab.root}/filters-broken"
+    let e = read_json<ErrorReport>(lab.bsap(["create", repo.clone(), broken.clone(), "--branch", "broken"], 1)?)?
+    need(e.error == "git" && !present(broken), "a failing filter was not reported")?
+    need(lab.g(repo, ["branch", "--list", "broken"])?.is_empty(), "a failed create left its branch")?
+    need(names("$repo/.git/worktrees")? == ["filters-tree"], "a failed create left its git folder")?
+    no_trash(lab.root)?
+    "filtered file written by git, CRLF kept, submodule left empty and reported, a failing filter refused the worktree"
+}
+
+/// No copy below `path` may hold the marker, whatever the file is called.
+priv fn no_marker(path: str) needs { std.sys.Fs } fails { Flaw } {
+    for file in files_below(path)? { need(!get("$path/$file")?.contains(MARKER), "a secret was cloned: $file")? }
+}
+
+priv fn check_secrets(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let repo = lab.sample("secrets", 3)?
+    put("$repo/config/tracked.pem", MARKER)?
+    lab.commit(repo)?
+    put("$repo/.git/info/exclude", "deps\n.env\n")?
+    let hidden = [".env", ".env.local", "client.pem", "bundle.p12", "store.pfx", "credentials.json", "id_ed25519", "Client.PEM.bak"]
+    for name in hidden { put("$repo/deps/nested/$name", MARKER)? }
+    put("$repo/deps/ok.js", "ok")?
+    put("$repo/.env", MARKER)?
+    // Other names for a secret: a hard link and two symbolic ones.
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str("$repo/deps/nested/client.pem"), std.path.OsPath.from_str("$repo/deps/aaa.txt"))? }
+    catch { std.sys.IoError { .. } => fail Flaw { why: "cannot make a hard link" } }
+    link("nested/client.pem", "$repo/deps/notes.txt")?
+    link("../.env", "$repo/deps/settings")?
+    let secrets = hidden.len() + 3
+    let dest = "${lab.root}/secrets-tree"
+    let r = read_json<CreateReport>(lab.bsap(["create", repo.clone(), dest.clone(), "--include", "deps"], 0)?)?
+    need(r.secrets_skipped == secrets + 1, "expected ${secrets + 1} skipped secrets, got ${r.secrets_skipped}: ${std.text.join(r.secret_paths, ", ")}")?
+    no_marker(dest)?
+    need(files_below("$dest/deps")? == ["ok.js"] && names("$dest/deps")? == ["nested", "ok.js"], "the include holds something else")?
+    lab.is_clean(dest)?
+    // A tracked secret that is wanted after all comes back through git.
+    let _ = lab.g(dest, ["update-index", "--no-skip-worktree", "--", "config/tracked.pem"])?
+    let _ = lab.g(dest, ["checkout", "--", "config/tracked.pem"])?
+    need(present("$dest/config/tracked.pem"), "git cannot bring the tracked secret back")?
+    let c = read_json<CloneReport>(lab.bsap(["clone", "$repo/deps", "${lab.root}/secrets-copy"], 0)?)?
+    // `../.env` leads out of a plain folder clone, so it is a refused link there.
+    need(c.secrets_skipped + c.links_refused == secrets, "the folder clone skipped ${c.secrets_skipped}")?
+    no_marker("${lab.root}/secrets-copy")?
+    let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "1", "--include", "deps"], 0)?
+    let _ = lab.bsap(["pool", "claim", repo.clone(), "${lab.root}/secrets-claimed"], 0)?
+    no_marker("${lab.root}/secrets-claimed")?
+    let e = read_json<ErrorReport>(lab.bsap(["create", repo, "${lab.root}/secrets-asked", "--include", ".env"], 4)?)?
+    need(e.error == "fenced" && !present("${lab.root}/secrets-asked"), "a secret that was asked for by name was not refused")?
+    "secrets_skipped=${r.secrets_skipped}, 0 cloned, in create, clone and pool; --include .env refused"
+}
+
+/// Several creates for one place at once: one gets it, the others leave neither a branch nor a git folder.
+priv fn place_race(lab: Lab, repo: str) needs { std.sys.Process } fails { Flaw } {
+    let dest = "${lab.root}/wanted"
+    let before = lab.g(repo, ["worktree", "list"])?.lines().len()
+    let cmds: Vec<std.sys.Command> = []
+    for i in 0..6 { cmds.push(lab.command(["create", repo.clone(), dest.clone(), "--branch", "wanted-$i", "--json"], "")) }
+    let done = try { std.sys.run_batch(cmds, 6)? } catch { std.sys.IoError { .. } => fail Flaw { why: "the creates did not start" } }
+    let won: u64 = 0
+    for i in 0..6 {
+        let branch = lab.g(repo, ["branch", "--list", "wanted-$i"])?
+        if done[i].status == (std.sys.Exit.Code { code: 0 }) { won += 1; need(!branch.is_empty(), "the winner has no branch")?; continue }
+        need(read_json<ErrorReport>(done[i].stdout)?.error == "dest_exists", "a losing create gave ${done[i].stdout.trim()}")?
+        need(branch.is_empty(), "a losing create left its branch")?
+    }
+    need(won == 1, "$won of 6 creates got the same place")?
+    need(lab.g(repo, ["worktree", "list"])?.lines().len() == before + 1, "a losing create left its git folder")?
+    lab.is_clean(dest)?
+}
+
+priv fn refusals_on(lab: Lab, place: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let repo = lab.sample("refusals", 4)?
+    let _ = lab.bsap(["create", repo.clone(), "$place/tree"], 5)?
+    let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "1"], 0)?
+    let e = read_json<ErrorReport>(lab.bsap(["pool", "claim", repo.clone(), "$place/tree", "--branch", "far"], 4)?)?
+    need(e.error == "bad_dest", "a claim to another volume gave ${e.error}")?
+    let s = read_json<StatusReport>(lab.bsap(["pool", "status", repo.clone()], 0)?)?
+    need(s.ready == 1, "a refused claim used up the spare")?
+    need(!present("$place/tree"), "something was left on the other volume")?
+    no_trash(place)?
+    let taken = "${lab.root}/taken"
+    put("$taken/keep.txt", "keep")?
+    let cases: [(Vec<str>, u8, str); 9] = [
+        (["create", repo.clone(), "${lab.root}/no/such/place"], 1, "missing_path"),
+        (["create", "${lab.root}/no-repo", "${lab.root}/x"], 1, "missing_path"),
+        (["create", taken.clone(), "${lab.root}/x"], 1, "not_a_repo"),
+        (["create", repo.clone(), taken.clone()], 4, "dest_exists"),
+        (["create", repo.clone(), "${lab.root}/x", "--from", "nowhere"], 1, "bad_ref"),
+        (["create", repo.clone(), "${lab.root}/x", "--branch", "main"], 4, "branch_taken"),
+        (["create", repo.clone(), "${lab.root}/x", "--include", "missing"], 1, "missing_path"),
+        (["clone", "$repo/src", "$repo/src/inside"], 4, "bad_dest"),
+        (["create", repo.clone(), "${lab.root}/x", "--brnach", "typo"], 2, "usage"),
+    ]
+    for one in cases {
+        let got = read_json<ErrorReport>(lab.bsap(one.0, one.1)?)?
+        need(got.error == one.2, "expected ${one.2}, got ${got.error}: ${got.message}")?
+        need(!present("${lab.root}/x"), "a refused command left a destination")?
+    }
+    need(names(taken)? == ["keep.txt"], "a refused create touched the folder that was there")?
+    no_trash(lab.root)?
+    let dirty = "${lab.root}/refusals-dirty"
+    let _ = lab.bsap(["pool", "claim", repo.clone(), dirty.clone()], 0)?
+    put("$dirty/new.txt", "work")?
+    let _ = lab.bsap(["remove", dirty.clone()], 1)?
+    need(present("$dirty/new.txt"), "remove deleted uncommitted work")?
+    let _ = lab.bsap(["remove", dirty.clone(), "--force"], 0)?
+    let _ = lab.bsap(["remove", repo.clone()], 4)?
+    need(!present(dirty) && present("$repo/.git"), "remove took the wrong folder")?
+    place_race(lab, repo)?
+    "13 refusals with their own error and exit status, nothing left behind, the spare kept; 6 creates for one place: 1 winner"
+}
+
+priv fn check_refusals(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let v = lab.volume("refusals", "HFS+", 20)?
+    defer Volume.close(move v, lab)?
+    refusals_on(lab, v.path())?
+}
+
+/// Bytes that no file system can compress or store once.
+priv fn noise(seed: u64, len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let state = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1
+    while out.len() < len {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        out.push_u64_le(state)
+    }
+    out
+}
+
+const NOISE_FILES: u64 = 160
+const NOISE_BYTES: u64 = 65536
+
+priv fn savings_on(lab: Lab, place: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    folder("$place/data")?
+    for i in 0..NOISE_FILES {
+        let bytes = noise(i + 1, NOISE_BYTES)
+        try { std.sys.Fs.write_atomic("$place/data/f$i.bin", bytes)? } catch { std.sys.IoError { .. } => fail Flaw { why: "cannot fill the volume" } }
+    }
+    let before = lab.used_kb(place)?
+    let r = read_json<CloneReport>(lab.bsap(["clone", "$place/data", "$place/cloned"], 0)?)?
+    need(r.files_cloned_cow == NOISE_FILES && r.files_copied_fallback == 0, "not every file was cloned")?
+    need(r.bytes_logical == NOISE_FILES * NOISE_BYTES, "wrong size: ${r.bytes_logical}")?
+    let cloned = lab.used_kb(place)?.saturating_sub(before)
+    folder("$place/copied")?
+    for i in 0..NOISE_FILES {
+        let bytes = try { std.sys.Fs.read("$place/data/f$i.bin")? } catch { std.sys.IoError { .. } => fail Flaw { why: "cannot read back" } }
+        try { std.sys.Fs.write_atomic("$place/copied/f$i.bin", bytes)? } catch { std.sys.IoError { .. } => fail Flaw { why: "cannot copy" } }
+    }
+    let copied = lab.used_kb(place)?.saturating_sub(before + cloned)
+    // The copy proves that the measurement sees new blocks at all.
+    need(copied >= 9000, "a byte copy of 10 MiB used only $copied KiB, so this measurement says nothing")?
+    need(cloned * 5 < copied, "the clone used $cloned KiB, a byte copy $copied KiB")?
+    "10 MiB in $NOISE_FILES files: files_cloned_cow=${r.files_cloned_cow} in ${r.elapsed_ms} ms, $cloned KiB of new disk use; a byte copy used $copied KiB"
+}
+
+priv fn check_savings(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let v = lab.volume("savings", "APFS", 80)?
+    defer Volume.close(move v, lab)?
+    savings_on(lab, v.path())?
+}
+
+priv fn run_check(lab: Lab, number: u64) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Flaw } {
+    match number {
+        1 => check_native(lab)?,
+        2 => check_strict(lab)?,
+        3 => check_isolation(lab)?,
+        4 => check_fallback(lab)?,
+        5 => check_links(lab)?,
+        6 => check_crash(lab)?,
+        7 => check_claims(lab)?,
+        8 => check_names(lab)?,
+        9 => check_filters(lab)?,
+        10 => check_secrets(lab)?,
+        11 => check_refusals(lab)?,
+        12 => check_savings(lab)?,
+        13 => check_fenced_sources(lab)?,
+        14 => check_branch_races(lab)?,
+        15 => check_allow(lab)?,
+        _ => fail Flaw { why: "there is no check $number" },
+    }
+}
+
+/// Runs all checks, or the one that `--only` names.
+pub fn torture_check(raw: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError }
+{
+    let picked = try { let a = Args.parse(raw, ["--only"], ["--all", "--json"])?; a.expect(0, "torture-check [--all] [--only N]")?; a.number("--only", 0)? } catch {
+        e => { std.sys.Stdio.eprintln("bsap: ${e.message()}"); return 2 }
+    }
+    if picked > NAMES.len() { std.sys.Stdio.eprintln("bsap: there are ${NAMES.len()} checks"); return 2 }
+    let json = raw.contains("--json")
+    let rows: Vec<CheckRow> = []
+    for i in 0..NAMES.len() {
+        if picked != 0 && picked != i + 1 { continue }
+        let start = std.perf.now_ns()
+        let tmp = std.r#test.TempDir.with_prefix("bsap-torture")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let result = try { run_check(Lab.open(root)?, i + 1)? }
+        let (passed, detail) = match move result { .Ok(text) => (true, text), .Err(flaw) => (false, flaw.why) }
+        if !json { std.sys.Stdio.write_out("${if passed { "PASS" } else { "FAIL" }} ${i + 1}. ${NAMES[i]}: $detail\n")? }
+        rows.push(CheckRow { number: i + 1, name: NAMES[i].clone(), passed, detail, elapsed_ms: ms_since(start) })
+    }
+    let good: u64 = 0
+    for row in rows { if row.passed { good += 1 } }
+    let r = TortureReport { ok: good == rows.len(), passed: good, total: rows.len(), checks: rows }
+    std.sys.Stdio.write_out(if json { "${std.json.encode(r)}\n" } else { "torture-check: ${r.passed}/${r.total} PASS\n" })?
+    if r.ok { 0 } else { 1 }
+}

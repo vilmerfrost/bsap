@@ -1,0 +1,212 @@
+namespace bsap
+
+// Work that is not finished yet lives in a staging folder beside its destination. One lock file names that
+// folder and is held for as long as the work runs. The kernel drops the lock when the process ends, however
+// it ends, so a lock file that nobody holds marks what a crash left behind, and `sweep` removes it.
+
+const STAGING: str = ".bsap-staging-"
+/// Starts the reason of a git worktree lock while bsap still builds the worktree.
+const SETUP_REASON: str = "bsap setup "
+/// The reason while the worktree waits in the pool.
+pub const SPARE_REASON: str = "bsap spare"
+
+pub struct Setup {
+    pub id: str,
+    pub lock_path: str,
+    pub dir: str,
+}
+
+/// What bsap knows about a worktree it made, kept in the worktree's git folder.
+@derive(std.Json)
+pub struct Note {
+    pub base: str,
+    pub created_ms: u64,
+    pub spare: bool,
+    pub includes: Vec<str>,
+    /// The secrets that `--allow` let in.
+    pub allow: Vec<str> = [],
+}
+
+@derive(std.Json, Copy)
+pub struct Swept {
+    pub setups_removed: u64,
+    pub worktrees_finished: u64,
+}
+
+pub fn default_pool(common: str) -> str { "$common/bsap-pool" }
+
+/// How long to wait for another bsap that holds a lock.
+const LOCK_WAIT_S: i64 = 30
+
+priv fn journal(common: str) -> str { "$common/bsap-pool/journal" }
+
+pub fn make_dirs(path: str) needs { std.sys.Fs } fails { BsapError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { path: at, kind } => fail io_failure("create", at, kind) }
+}
+
+pub fn put_text(path: str, text: str) needs { std.sys.Fs } fails { BsapError } {
+    try { std.sys.Fs.write_atomic(path, text)? } catch { std.sys.IoError { path: _, kind } => fail io_failure("write", path, kind) }
+}
+
+pub fn present(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? true }
+
+/// Takes the lock file for `path` and waits for its holder. The kernel drops the lock when the holder ends,
+/// however it ends, so no lock is ever stale.
+pub fn wait_lock(path: str, what: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { BsapError } {
+    try { std.sys.Fs.lock_path_within(path, std.time.seconds(LOCK_WAIT_S))? } catch {
+        std.sys.IoError { path: at, kind } => fail if kind is .TimedOut { BsapError.Busy { what: what.clone() } } else { io_failure("lock", at, kind) }
+    }
+}
+
+/// Plans a setup whose staging folder lies in `beside`. Its lock file goes to the journal of the repository,
+/// or beside the staging folder when there is none.
+pub fn Setup.plan(common: Option<str>, beside: str) -> Setup needs { std.sys.Fs } fails { BsapError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("bsap")
+    let id = "$pid-$nonce"
+    let folder = if common is .Some(at) { journal(at) } else { beside.clone() }
+    if common is .Some(_) { make_dirs(folder)? }
+    Setup { lock_path: std.path.join(folder, "$STAGING$id.lock"), dir: std.path.join(beside, "$STAGING$id"), id }
+}
+
+priv fn same_file(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } {
+    let open = try std.sys.Fs.stat_fd(fd)
+    let named = try std.sys.Fs.lstat(path)
+    match (open, named) { (.Ok(a), .Ok(b)) => a.file_id() == b.file_id(), _ => false }
+}
+
+/// Takes the lock and makes the staging folder. Close the descriptor when the setup is over.
+pub fn Setup.start(s: Setup) -> std.os.Fd needs { std.sys.Fs } fails { BsapError } {
+    try {
+        let fd = std.sys.Fs.open(s.lock_path, .ReadWriteCreateNew)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        // A sweep that came between the two calls has already removed the file.
+        if !same_file(fd, s.lock_path) { fail BsapError.Busy { what: "the staging folder" } }
+        std.sys.Fs.write_all(fd, s.dir)?
+        std.sys.Fs.create_dir_mode(s.dir, 448)?
+        fd
+    } catch {
+        std.sys.IoError { path: at, kind } => fail io_failure("prepare", if at.is_empty() { s.dir } else { at }, kind),
+        _ => ?,
+    }
+}
+
+priv fn open_up(dir: str) needs { std.sys.Fs, std.os.Libc } {
+    let opened = try {
+        let fd = std.os.DirFd.open_dir_nofollow(dir)?
+        defer std.os.DirFd.close_quiet(move fd)
+        std.os.fchmod(fd.raw_fd(), 448)?
+    }
+    // The second attempt to remove the tree reports what is wrong here.
+    if opened is .Err(_) { return }
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if entry.kind is .Dir { open_up("$dir/${entry.name}") }
+    }
+}
+
+/// Removes a tree without following links. Folders cloned without write permission are opened up first.
+pub fn wipe(path: str) needs { std.sys.Fs, std.os.Libc } fails { BsapError } {
+    if (try std.sys.Fs.remove_tree(path)) is .Ok(_) { return }
+    open_up(path)
+    try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { path: at, kind } => fail io_failure("remove", at, kind) }
+}
+
+/// The git folder of a linked worktree, if `worktree` is one that belongs to `common`.
+pub fn git_folder(common: str, worktree: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("$worktree/.git")? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    if !text.starts_with("gitdir: ") { return .None }
+    let named = text[8..text.len()].trim().clone()
+    let folder = std.sys.Fs.resolve(if named.starts_with("/") { named } else { "$worktree/$named" }) ?? ""
+    if (std.path.parent(folder) ?? "") != "$common/worktrees" || !(std.sys.Fs.exists(folder) ?? false) { return .None }
+    .Some(folder)
+}
+
+pub fn lock_reason(folder: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$folder/locked") ?? ""
+    text.trim().clone()
+}
+
+pub fn setup_reason(id: str) -> str { "$SETUP_REASON$id" }
+
+pub fn read_note(folder: str) -> Option<Note> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$folder/bsap.json") ?? ""
+    let note = try std.json.decode<Note>(text)
+    match move note { .Ok(n) => .Some(n), .Err(_) => .None }
+}
+
+pub fn write_note(folder: str, note: Note) needs { std.sys.Fs } fails { BsapError } {
+    put_text("$folder/bsap.json", std.json.encode(note))?
+}
+
+/// Ends the setup lock of a published worktree: a spare stays locked against `git worktree prune`.
+pub fn release_worktree(folder: str, spare: bool) needs { std.sys.Fs } fails { BsapError } {
+    if spare { put_text("$folder/locked", SPARE_REASON)?; return }
+    try { std.sys.Fs.remove("$folder/locked")? } catch {
+        std.sys.IoError { path: _, kind } => if !(kind is .NotFound) { fail io_failure("unlock", folder, kind) }
+    }
+}
+
+/// Finishes or removes every worktree that setup `id` registered. A worktree counts as published when the
+/// path git has for it holds that very worktree outside the staging folder.
+priv fn settle_worktrees(common: str, id: str, dir: str, mut swept: Swept)
+    needs { std.sys.Fs, std.os.Libc } fails { BsapError }
+{
+    let reason = setup_reason(id)
+    for entry in std.sys.Fs.list("$common/worktrees") ?? [] {
+        let folder = "$common/worktrees/${entry.name}"
+        if lock_reason(folder) != reason { continue }
+        let pointer = std.sys.Fs.read_text("$folder/gitdir") ?? ""
+        let place = std.path.parent(pointer.trim()) ?? ""
+        let published = !place.is_empty() && !place.starts_with("$dir/") && git_folder(common, place) == Option.Some(folder.clone())
+        if published {
+            let spare = if read_note(folder) is .Some(note) { note.spare } else { false }
+            release_worktree(folder, spare)?
+            swept.worktrees_finished += 1
+        } else { wipe(folder)? }
+    }
+}
+
+/// Ends a setup: whatever is not published goes, and the lock file goes last.
+pub fn Setup.settle(s: Setup, common: Option<str>, mut swept: Swept) needs { std.sys.Fs, std.os.Libc } fails { BsapError } {
+    if common is .Some(at) { settle_worktrees(at, s.id, s.dir, mut swept)? }
+    wipe(s.dir)?
+    try { std.sys.Fs.remove(s.lock_path)? } catch {
+        std.sys.IoError { path: _, kind } => if !(kind is .NotFound) { fail io_failure("remove", s.lock_path, kind) }
+    }
+}
+
+/// Settles the setups in `folder` that no running process holds.
+priv fn sweep_folder(folder: str, common: Option<str>, mut swept: Swept) needs { std.sys.Fs, std.os.Libc } fails { BsapError } {
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        if !entry.name.starts_with(STAGING) || !entry.name.ends_with(".lock") || !(entry.kind is .File) { continue }
+        let name = entry.name[0..entry.name.len() - 5].clone()
+        let lock_path = "$folder/${entry.name}"
+        let .Ok(fd) = try std.sys.Fs.open(lock_path, .ReadWriteNoFollow) else { continue }
+        defer std.sys.Fs.close_quiet(move fd)
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(_) { continue }
+        if !same_file(fd, lock_path) { continue }
+        let dir = std.sys.Fs.read_text(lock_path) ?? ""
+        // Only ever remove a folder that carries the name of this very lock file.
+        let sibling = "$folder/$name"
+        let ours = if common is .Some(_) { (std.path.file_name(dir) ?? "") == name } else { dir == sibling }
+        let s = Setup { id: name[STAGING.len()..name.len()].clone(), dir: if ours { dir } else { sibling }, lock_path }
+        s.settle(common, mut swept)?
+        swept.setups_removed += 1
+    }
+}
+
+/// Cleans up after crashed runs in this repository.
+pub fn sweep(common: str) -> Swept needs { std.sys.Fs, std.os.Libc } fails { BsapError } {
+    let swept = Swept { setups_removed: 0, worktrees_finished: 0 }
+    sweep_folder(journal(common), .Some(common.clone()), mut swept)?
+    swept
+}
+
+/// Cleans up after crashed `bsap clone` runs that staged in `folder`.
+pub fn sweep_clones(folder: str) -> Swept needs { std.sys.Fs, std.os.Libc } fails { BsapError } {
+    let swept = Swept { setups_removed: 0, worktrees_finished: 0 }
+    sweep_folder(folder, .None, mut swept)?
+    swept
+}

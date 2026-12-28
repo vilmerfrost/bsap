@@ -1,0 +1,21 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "bcow"
+      url: "https://github.com/vilmerfrost/bcow.git"
+      version: "0.1.0"
+      commit: "aa6dc9384a54d14578baeac2a9197cfb1d3430e1"
+      hash: "blake3:d9cbd2b70d2fbafb5f79c16fc694bb4aa3fd9b2ec95e726bce63e9c9b95b2012"
+      caps: [.Fs]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "bsafe"
+      url: "https://github.com/vilmerfrost/bsafe.git"
+      version: "0.1.0"
+      commit: "bd21c96f58007b7b8d8dda26775241bd849f531b"
+      hash: "blake3:d48adef95198c10bfe761948d36d2b4eb18a66d29fb807f44e765f7ff6803c01"
+      caps: [.Fs]
+    }
+  ]
+}

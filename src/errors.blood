@@ -1,0 +1,74 @@
+namespace bsap
+
+/// Why bsap stopped. Every variant has a stable `code` for scripts and an exit status.
+pub enum BsapError {
+    Usage { why: str },
+    NotARepo { why: str },
+    BadRef { name: str },
+    MissingPath { path: str },
+    DestExists { path: str },
+    BadDest { why: str },
+    /// The volume has no copy-on-write clones, or source and destination are on different volumes.
+    Unsupported { why: str },
+    /// The caller named a secret itself.
+    Fenced { path: str, reason: str },
+    BranchTaken { branch: str, why: str },
+    PoolEmpty { base: str },
+    Busy { what: str },
+    Git { step: str, detail: str },
+    Io { step: str, path: str, why: str },
+}
+
+pub fn BsapError.code(e: BsapError) -> str {
+    match e {
+        .Usage { .. } => "usage",
+        .NotARepo { .. } => "not_a_repo",
+        .BadRef { .. } => "bad_ref",
+        .MissingPath { .. } => "missing_path",
+        .DestExists { .. } => "dest_exists",
+        .BadDest { .. } => "bad_dest",
+        .Unsupported { .. } => "cow_unsupported",
+        .Fenced { .. } => "fenced",
+        .BranchTaken { .. } => "branch_taken",
+        .PoolEmpty { .. } => "pool_empty",
+        .Busy { .. } => "busy",
+        .Git { .. } => "git",
+        .Io { .. } => "io",
+    }
+}
+
+/// 1 failure, 2 usage, 3 empty pool, 4 refused, 5 no copy-on-write.
+pub fn BsapError.exit_status(e: BsapError) -> u8 {
+    match e {
+        .Usage { .. } => 2,
+        .PoolEmpty { .. } => 3,
+        .DestExists { .. } | .BadDest { .. } | .Fenced { .. } | .BranchTaken { .. } => 4,
+        .Unsupported { .. } => 5,
+        .NotARepo { .. } | .BadRef { .. } | .MissingPath { .. } | .Busy { .. } | .Git { .. } | .Io { .. } => 1,
+    }
+}
+
+pub fn BsapError.message(e: BsapError) -> str {
+    match e {
+        .Usage { why } => why.clone(),
+        .NotARepo { why } => "not a usable git worktree: $why",
+        .BadRef { name } => "no commit found for `$name`",
+        .MissingPath { path } => "nothing at `$path`",
+        .DestExists { path } => "`$path` already exists",
+        .BadDest { why } => why.clone(),
+        .Unsupported { why } => "copy-on-write is not available: $why (use --allow-fallback to copy bytes)",
+        .Fenced { path, reason } => "`$path` is a secret and is not cloned: $reason",
+        .BranchTaken { branch, why } => "branch `$branch` $why",
+        .PoolEmpty { base } => "no warm spare for ${short_id(base)}; run `bsap pool warm`",
+        .Busy { what } => "$what is in use by another bsap",
+        .Git { step, detail } => "git $step failed: $detail",
+        .Io { step, path, why } => "cannot $step `$path`: $why",
+    }
+}
+
+pub fn short_id(sha: str) -> str { if sha.len() > 12 { sha[0..12].clone() } else { sha.clone() } }
+
+/// An `IoError` with the step that hit it.
+pub fn io_failure(step: str, path: str, kind: std.sys.IoKind) -> BsapError {
+    BsapError.Io { step: step.clone(), path: path.clone(), why: std.sys.IoKind.message(kind) }
+}

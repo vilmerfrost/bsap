@@ -1,0 +1,265 @@
+namespace bsap
+
+// Fast tests of single parts. `bsap torture-check` runs the whole program.
+
+test "arguments: values, flags, repeats and what is refused" {
+    let a = Args.parse(["repo", "--include", "x", "--include=y", "--json", "--", "--odd"], ["--include", "--from"], ["--json"])?
+    assert a.words == ["repo", "--odd"]
+    assert a.all("--include") == ["x", "y"]
+    assert a.has("--json") && !a.has("--force")
+    assert a.one("--from")? == ""
+    assert (try Args.parse(["--form", "x"], ["--from"], [])) is .Err(.Usage { .. })
+    assert (try Args.parse(["--from"], ["--from"], [])) is .Err(.Usage { .. })
+    assert (try Args.parse(["--from="], ["--from"], [])?.one("--from")) is .Err(.Usage { .. })
+    assert (try Args.parse(["--n", "-1"], ["--n"], [])?.number("--n", 5)) is .Err(.Usage { .. })
+    assert Args.parse([], ["--n"], [])?.number("--n", 5)? == 5
+}
+
+test "a link stays below the root by name" {
+    assert link_place("a/b", "c") == Option.Some("a/c")
+    assert link_place("a/b", "../c") == Option.Some("c")
+    assert link_place("a/b", "../../c") is .None
+    assert link_place("b", "..") is .None
+    assert link_place("a/b", "/etc/hosts") is .None
+}
+
+test "every error has its own code, and refusals differ from failures" {
+    let all: Vec<BsapError> = [
+        .Usage { why: "w" }, .NotARepo { why: "w" }, .BadRef { name: "n" }, .MissingPath { path: "p" }, .DestExists { path: "p" },
+        .BadDest { why: "w" }, .Unsupported { why: "w" }, .Fenced { path: "p", reason: "r" }, .BranchTaken { branch: "b", why: "w" },
+        .PoolEmpty { base: "b" }, .Busy { what: "w" }, .Git { step: "s", detail: "d" }, .Io { step: "s", path: "p", why: "w" },
+    ]
+    let codes = Set.new<str>()
+    for e in all {
+        assert codes.insert(e.code())
+        assert e.exit_status() != 0
+        assert !e.message().is_empty()
+    }
+    assert codes.len() == 13
+}
+
+test "a new path needs a real parent and a free name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/real")?
+        std.sys.Fs.symlink("real", "$root/alias")?
+        assert fresh_path("$root/alias/new/")? == "$root/real/new"
+        assert (try fresh_path("$root/real")) is .Err(.DestExists { .. })
+        assert (try fresh_path("$root/none/new")) is .Err(.MissingPath { .. })
+        assert (try fresh_path("/")) is .Err(.BadDest { .. })
+    }
+}
+
+test "sweep takes dead setups only, and only folders with the name of their lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let dead = Setup.plan(.None, root)?
+        std.sys.Fs.close_quiet(dead.start()?)
+        std.sys.write_text("${dead.dir}/half", "x")?
+        let live = Setup.plan(.None, root)?
+        let fd = live.start()?
+        defer std.sys.Fs.close_quiet(move fd)
+        // A lock file that points at somebody's work.
+        std.sys.Fs.make_dir_all("$root/work")?
+        std.sys.write_text("$root/.bsap-staging-1-1.lock", "$root/work")?
+        assert sweep_clones(root)?.setups_removed == 2
+        assert !present(dead.dir) && !present(dead.lock_path)
+        assert present(live.dir) && present(live.lock_path)
+        assert present("$root/work")
+    }
+}
+
+test "a read-only folder is cloned with its mode and can be removed" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/from/locked")?
+        std.sys.write_text("$root/from/locked/a", "a")?
+        std.sys.write_text("$root/from/skip-me", "b")?
+        set_mode("$root/from/locked", 365)?
+        set_mode("$root/from", 365)?
+        let rules = CopyRules { skip: ["skip-me"], allow_fallback: true }
+        let (count, _, to) = clone_folder(Git.load(), CloneAsk { from: "$root/from", to: "$root/to", rules })?
+        assert count.files_cloned_cow + count.files_copied_fallback == 1
+        assert !present("$to/skip-me")
+        assert (std.sys.Fs.lstat(to)?.mode.to_u32() & 511) == 365
+        assert (std.sys.Fs.lstat("$to/locked")?.mode.to_u32() & 511) == 365
+        wipe(to)?
+        wipe("$root/from")?
+        assert std.sys.Fs.list(root)?.is_empty()
+    }
+}
+
+test "external links are kept only on request, and never when they lead back or to a secret" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/repo")?
+        std.sys.write_text("$root/tool", "x")?
+        std.sys.write_text("$root/client.pem", "made up")?
+        let keep = CopyRules { keep_external_links: true }
+        assert judge_link("$root/repo", "a", "$root/tool", CopyRules {}) is .Refuse
+        assert judge_link("$root/repo", "a", "$root/tool", keep) is .Keep
+        assert judge_link("$root/repo", "a", "../tool", keep) is .Refuse
+        assert judge_link("$root/repo", "a", "$root/client.pem", keep) is .Secret
+        assert judge_link("$root/repo", "a", "$root/repo/b", keep) is .Refuse
+        std.sys.Fs.symlink("$root/client.pem", "$root/harmless")?
+        assert judge_link("$root/repo", "a", "$root/harmless", keep) is .Secret
+    }
+}
+
+test "the fence keeps harmless names, and an allowed path opens nothing beside it" {
+    for name in [".env.example", "web/.env.sample", "src/credentials.ts", "docs/credentials.md"] { assert denied(name, []) is .None }
+    for name in [".env", ".env.local", "credentials.json", "talk/slides.key", ".gnupg", "a/.ssh"] { assert denied(name, []) is .Some(_) }
+    let allow: Vec<str> = ["talk/slides.key", ".aws/sample"]
+    assert denied("talk/slides.key", allow) is .None
+    assert denied("slides.key", allow) is .Some(_)
+    assert denied("talk/other.key", allow) is .Some(_)
+    assert denied(".aws/real", allow) is .Some(_)
+    assert leads_to_allowed(".aws", allow) && !leads_to_allowed(".aw", allow) && !leads_to_allowed(".aws/sample", allow)
+    let in_kube = CopyRules { above: "/home/me/.kube" }
+    assert in_kube.denied("config") is .Some(_)
+    assert in_kube.denied("notes.txt") is .None
+    assert CopyRules {}.denied("config") is .None
+    for path in ["", ".", "..", "../a", "/a", "a/", "a//b", "a/../b", "./a"] { assert (try check_plain("--allow", path)) is .Err(.Usage { .. }) }
+    check_plain("--allow", "talk/slides.key")?
+}
+
+test "a folder of secrets is refused as a source, by its own name and through a link" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        for name in [".gnupg", ".ssh"] {
+            std.sys.Fs.make_dir_all("$root/$name/sub")?
+            std.sys.write_text("$root/$name/plain", "made up")?
+        }
+        std.sys.Fs.symlink(".gnupg", "$root/harmless")?
+        let before = std.sys.Fs.list(root)?.len()
+        for name in [".gnupg", ".ssh", ".ssh/sub", "harmless"] {
+            let ask = CloneAsk { from: "$root/$name", to: "$root/out", rules: CopyRules { allow: ["plain"], allow_fallback: true } }
+            assert (try clone_folder(Git.load(), ask)) is .Err(.Fenced { .. })
+            // No destination, no staging folder, no lock file.
+            assert std.sys.Fs.list(root)?.len() == before
+        }
+    }
+}
+
+test "the branch lock is one for all worktrees of a repository" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let lab = Lab.open(root)?
+        let g = Git { env: lab.git.env.clone(), stop_at: "" }
+        let repo = Repo.open(g, lab.sample("repo", 2)?)?
+        let _ = create(g, repo, CreateAsk { dest: "$root/tree", branch: "one", allow_fallback: true })?
+        let other = Repo.open(g, "$root/tree")?
+        let path = "${other.common}/bsap-pool/branch"
+        let turn = lock_branches(repo)?
+        let busy = try { std.sys.Fs.Lock.release(std.sys.Fs.lock_path_within(path, std.time.seconds(0))?) }
+        std.sys.Fs.Lock.release(move turn)
+        assert busy is .Err(_)
+        // Free again after a claim that failed while it held the lock.
+        let _ = warm(g, repo, WarmAsk { count: 1, allow_fallback: true })?
+        assert (try claim(g, ClaimAsk { repo: repo.top.clone(), dest: "$root/more", branch: "one" })) is .Err(.BranchTaken { .. })
+        std.sys.Fs.Lock.release(std.sys.Fs.lock_path_within(path, std.time.seconds(0))?)
+    }
+}
+
+test "a note from before --allow is still read" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.write_text("${tmp.path()}/bsap.json", r#"{"base":"b","created_ms":1,"spare":true,"includes":[]}"#)?
+        let .Some(note) = read_note(tmp.path()) else { assert false; return }
+        assert note.spare && note.allow.is_empty()
+    }
+}
+
+test "create, warm, claim and gc in one repository" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let lab = Lab.open(root)?
+        let g = Git { env: lab.git.env.clone(), stop_at: "" }
+        let repo = Repo.open(g, lab.sample("repo", 8)?)?
+        let made = create(g, repo, CreateAsk { dest: "$root/tree", branch: "one", allow_fallback: true })?
+        assert made.files_cloned_cow + made.files_copied_fallback == 8 && made.files_written_by_git == 0
+        if std.os.target() is .MacOs { assert made.files_cloned_cow == 8 }
+        lab.is_clean("$root/tree")?
+        // A linked worktree works as the source too.
+        assert Repo.open(g, "$root/tree")?.common == repo.common
+        assert (try create(g, repo, CreateAsk { dest: "$root/other", branch: "one", allow_fallback: true })) is .Err(.BranchTaken { .. })
+        let ask = WarmAsk { count: 2, allow_fallback: true }
+        assert warm(g, repo, ask)?.created == 2
+        assert warm(g, repo, ask)?.created == 0
+        let got = claim(g, ClaimAsk { repo: repo.top.clone(), dest: "$root/claimed", branch: "two" })?
+        assert got.spares_left == 1
+        lab.is_clean("$root/claimed")?
+        assert gc(repo, "", 1)?.spares_expired == 0
+        assert gc(repo, "", 0)?.spares_expired == 1
+        assert (try claim(g, ClaimAsk { repo: repo.top.clone(), dest: "$root/more" })) is .Err(.PoolEmpty { .. })
+        // A new commit makes the spares of the old one useless for a claim.
+        let _ = warm(g, repo, ask)?
+        put("${repo.top}/new.txt", "new")?
+        lab.commit(repo.top)?
+        let state = status(Repo.open(g, repo.top)?, "")?
+        assert state.ready == 0 && state.other_base == 2
+        assert (try claim(g, ClaimAsk { repo: repo.top.clone(), dest: "$root/more", branch: "three" })) is .Err(.PoolEmpty { .. })
+        assert lab.g(repo.top, ["branch", "--list", "three"])?.is_empty()
+        assert remove(g, "$root/tree", false)?.branch_kept == "one"
+        assert !present("$root/tree")
+    }
+}
+
+test "a branch is taken back only while it stands where it was made" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let lab = Lab.open(std.sys.Fs.resolve(tmp.path())?)?
+        let g = Git { env: lab.git.env.clone(), stop_at: "" }
+        let top = lab.sample("repo", 1)?
+        let repo = Repo.open(g, top)?
+        assert take_branch(g, repo, "new", repo.head)?
+        assert !take_branch(g, repo, "new", repo.head)?
+        assert drop_branch(g, repo, "new", repo.head)
+        assert take_branch(g, repo, "moved", repo.head)?
+        put("$top/more.txt", "more")?
+        lab.commit(top)?
+        let _ = lab.g(top, ["branch", "-f", "moved", "HEAD"])?
+        assert !drop_branch(g, repo, "moved", repo.head)
+        assert (try take_branch(g, repo, "moved", repo.head)) is .Err(.BranchTaken { .. })
+        assert (try take_branch(g, repo, "bad..name", repo.head)) is .Err(.Usage { .. })
+    }
+}
+
+test "an index is filled in entry by entry, or not at all" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let lab = Lab.open(std.sys.Fs.resolve(tmp.path())?)?
+        let g = Git { env: lab.git.env.clone(), stop_at: "" }
+        let top = lab.sample("repo", 9)?
+        let _ = g.run(top, ["-c", "index.version=2", "read-tree", "HEAD"])?
+        let entries = index_entries(g, top)?
+        let paths = [e.path.clone() for e in entries]
+        let seeds = [seed_for("$top/${e.path}", e.oid) for e in entries]
+        for seed in seeds { assert seed is .Some(_) }
+        assert seed_for("$top/${paths[0]}", entries[1].oid) is .None
+        let blank = std.sys.Fs.read("$top/.git/index")?
+        assert seeded_index(blank.view_of()[0..40], paths, seeds) is .None
+        assert seeded_index(blank, ["not/there"], [seeds[0]]) is .None
+        seed_index("$top/.git", paths, seeds)?
+        // git sees no difference and finds nothing to read again.
+        assert g.run(top, ["diff-files", "--name-only"])?.is_empty()
+        lab.is_clean(top)?
+    }
+}

@@ -1,0 +1,384 @@
+namespace bsap
+
+// Builds a git worktree out of clones. git registers it, git decides which files are right, and git writes
+// every file that a clone cannot stand for; bsap only saves it the bytes that are already on the disk.
+
+pub struct CreateAsk {
+    pub dest: str,
+    /// Empty for a detached HEAD.
+    pub branch: str = "",
+    /// Empty for HEAD, or for the tip of `branch` when that exists.
+    pub from: str = "",
+    pub includes: Vec<str> = [],
+    /// Files that pass although their name is fenced: exact paths from the top of the repository.
+    pub allow: Vec<str> = [],
+    pub allow_fallback: bool = false,
+    pub keep_external_links: bool = false,
+    /// A warm spare: detached, and still locked when it is published.
+    pub spare: bool = false,
+}
+
+@derive(std.Json)
+pub struct CreateReport {
+    pub ok: bool,
+    pub worktree_path: str,
+    pub branch: str,
+    pub base: str,
+    pub cow_supported: bool,
+    pub files_cloned_cow: u64,
+    pub files_copied_fallback: u64,
+    /// Files that differ from the commit in the source, or go through a filter such as Git LFS.
+    pub files_written_by_git: u64,
+    pub bytes_logical: u64,
+    pub links_created: u64,
+    pub links_refused: u64,
+    pub secrets_skipped: u64,
+    pub others_skipped: u64,
+    pub submodules_empty: u64,
+    pub filtered_files: u64,
+    pub sparse: bool,
+    pub elapsed_ms: u64,
+    pub secret_paths: Vec<str>,
+    pub refused_links: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+pub fn ms_since(start: u64) -> u64 { (std.perf.now_ns() - start) / 1_000_000 }
+
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.time.wall_ns(), 0).to_u64() / 1_000_000 }
+
+/// The commit of a local branch, if it exists.
+priv fn branch_tip(g: Git, repo: Repo, branch: str) -> Option<str> needs { std.sys.Process } fails { BsapError } {
+    let tip = g.ask(repo.top, ["rev-parse", "--verify", "--quiet", "refs/heads/$branch^{commit}"])?
+    if tip is .Some(sha) { .Some(sha.trim().clone()) } else { .None }
+}
+
+/// A branch that already exists can be used when it stands at `base` and no worktree has it.
+priv fn claim_existing(g: Git, repo: Repo, branch: str, tip: str, base: str) needs { std.sys.Process } fails { BsapError } {
+    if tip != base { fail .BranchTaken { branch: branch.clone(), why: "exists at another commit" } }
+    for row in worktree_rows(g, repo.top)? {
+        if row.branch == branch { fail .BranchTaken { branch: branch.clone(), why: "is checked out in `${row.path}`" } }
+    }
+}
+
+priv fn valid_branch(g: Git, repo: Repo, branch: str) needs { std.sys.Process } fails { BsapError } {
+    let good = !branch.starts_with("-") && g.ask(repo.top, ["check-ref-format", "refs/heads/$branch"])? is .Some(_)
+    if !good { fail .Usage { why: "`$branch` is not a valid branch name" } }
+}
+
+/// The lock on the branches of a repository, for all its worktrees. Two processes could otherwise both see that
+/// nobody has a branch, and both take it. It is held from `take_branch` until `HEAD` of the worktree names the
+/// branch, or until the branch is taken back. Whoever also needs the pool lock takes this one first.
+pub fn lock_branches(repo: Repo) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { BsapError } {
+    let folder = default_pool(repo.common)
+    make_dirs(folder)?
+    wait_lock("$folder/branch", "the branch lock of the repository")?
+}
+
+/// Makes sure that `branch` exists at `base` for a new worktree. Gives `true` when this call made it. The caller
+/// holds `lock_branches`.
+pub fn take_branch(g: Git, repo: Repo, branch: str, base: str) -> bool needs { std.sys.Process } fails { BsapError } {
+    if branch.starts_with("-") { fail .Usage { why: "`$branch` is not a valid branch name" } }
+    let made = try g.run(repo.top, ["branch", "--no-track", branch.clone(), base.clone()])
+    if made is .Ok(_) { return true }
+    valid_branch(g, repo, branch)?
+    if branch_tip(g, repo, branch)? is .Some(tip) { claim_existing(g, repo, branch, tip, base)?; return false }
+    let _ = made?
+    true
+}
+
+/// Takes back a branch that `take_branch` made. One that has moved since then stays.
+pub fn drop_branch(g: Git, repo: Repo, branch: str, base: str) -> bool needs { std.sys.Process } {
+    (try g.run(repo.top, ["update-ref", "-d", "refs/heads/$branch", base.clone()])) is .Ok(_)
+}
+
+/// The commit to start from. Fails early for a branch that cannot be used.
+priv fn choose_base(g: Git, repo: Repo, ask: CreateAsk) -> str needs { std.sys.Process } fails { BsapError } {
+    let asked: Option<str> = if ask.from.is_empty() { .None } else { .Some(repo.commit(g, ask.from)?) }
+    if ask.branch.is_empty() { return asked ?? repo.head.clone() }
+    valid_branch(g, repo, ask.branch)?
+    let .Some(tip) = branch_tip(g, repo, ask.branch)? else { return asked ?? repo.head.clone() }
+    let base = asked ?? tip.clone()
+    claim_existing(g, repo, ask.branch, tip, base)?
+    base
+}
+
+/// The paths that a git filter handles. Only git may write them: a clone would skip the filter.
+priv fn filtered_paths(g: Git, tree: str, entries: Vec<Tracked>) -> Set<str> needs { std.sys.Process } fails { BsapError } {
+    let out = Set.new<str>()
+    let input: str = ""
+    for entry in entries { if entry.mode.starts_with("100") { input.push(entry.path); input.push("\0") } }
+    if input.is_empty() { return out }
+    // Triples: path, attribute, value.
+    let parts = g.feed(tree, ["check-attr", "--cached", "-z", "--stdin", "filter"], input)?.split("\0")
+    let i: u64 = 0
+    while i + 2 < parts.len() {
+        if parts[i + 2] != "unspecified" && parts[i + 2] != "unset" { let _ = out.insert(parts[i].clone()) }
+        i += 3
+    }
+    out
+}
+
+priv struct TreePlan {
+    /// Paths whose bytes in the source should be the ones of the commit.
+    clone: Vec<Tracked>,
+    secrets: Vec<str>,
+    submodules: Set<str>,
+    filtered: u64,
+}
+
+priv fn plan_tree(g: Git, repo: Repo, tree: str, allow: Vec<str>) -> TreePlan needs { std.sys.Process } fails { BsapError } {
+    let wanted = index_entries(g, tree)?
+    let have = Map.new<str, str>()
+    for entry in index_entries(g, repo.top)? { have.insert(entry.path.clone(), "${entry.mode} ${entry.oid}") }
+    let filtered = filtered_paths(g, tree, wanted)?
+    let plan = TreePlan { clone: [], secrets: [], submodules: Set.new<str>(), filtered: filtered.len() }
+    for entry in wanted {
+        if entry.mode == "160000" { let _ = plan.submodules.insert(entry.path.clone()); continue }
+        if denied(entry.path, allow) is .Some(_) { plan.secrets.push(entry.path.clone()); continue }
+        if !entry.mode.starts_with("100") || filtered.contains(entry.path) { continue }
+        if have.get_view(entry.path) is .Some(same) && same == "${entry.mode} ${entry.oid}" { plan.clone.push(entry.clone()) }
+    }
+    plan
+}
+
+priv struct TrackedClone { outcome: Outcome, seed: Option<Seed> }
+
+/// Clones the planned files and compares each clone with the commit. A file that is gone, reached through a link, no longer a file, or a second name
+/// for one that is there, is left to git.
+priv fn clone_tracked(repo: Repo, tree: str, plan: TreePlan, ask: CreateAsk) -> Vec<TrackedClone>
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.tasks.Tasks } fails { BsapError }
+{
+    let last: str = ""
+    for file in plan.clone {
+        let folder = std.path.parent(file.path) ?? ""
+        if folder == last { continue }
+        make_dirs("$tree/$folder")?
+        last = folder
+    }
+    let fence = policy(ask.allow)
+    let allow_fallback = ask.allow_fallback
+    let done = std.tasks.par_map_dynamic(plan.clone, TILE, { file =>
+        let outcome = clone_checked(fence, repo.top, file.path, tree, allow_fallback)
+        let seed: Option<Seed> = if outcome is .Done { .. } { seed_for("$tree/${file.path}", file.oid) } else { .None }
+        TrackedClone { outcome, seed }
+    })
+    for one in done { if one.outcome is .Stopped { error } { fail error.clone() } }
+    done
+}
+
+/// Keeps tracked secrets out of the worktree without showing them as deleted.
+priv fn hide_secrets(g: Git, tree: str, secrets: Vec<str>) needs { std.sys.Process } fails { BsapError } {
+    let from: u64 = 0
+    while from < secrets.len() {
+        let to = std.num.min(from + 200, secrets.len())
+        let args: Vec<str> = ["update-index", "--skip-worktree", "--"]
+        for path in secrets.view_of()[from..to] { args.push(path.clone()) }
+        let _ = g.run(tree, args)?
+        from = to
+    }
+}
+
+/// Lets git compare every clone with the commit and write what is missing or different. Gives those paths.
+priv fn finish_tree(g: Git, tree: str, plan: TreePlan, sparse: bool) -> Vec<str>
+    needs { std.sys.Process, std.sys.Fs } fails { BsapError }
+{
+    let _ = g.ask(tree, ["update-index", "-q", "--refresh"])?
+    if sparse { let _ = g.run(tree, ["sparse-checkout", "reapply"])? }
+    hide_secrets(g, tree, plan.secrets)?
+    let wrong = [path.clone() for path in nul_parts(g.run(tree, ["diff-files", "--name-only", "-z"])?) if !plan.submodules.contains(path)]
+    if !wrong.is_empty() || plan.submodules.len() > 0 { let _ = g.run(tree, ["checkout-index", "-f", "-a", "-u", "-q"])? }
+    for path in plan.secrets {
+        if present("$tree/$path") { fail .Fenced { path: path.clone(), reason: "git wrote a tracked secret; git 2.36 or newer is needed" } }
+    }
+    wrong
+}
+
+/// Fails for an include that is a secret itself, leaves the repository or does not exist.
+pub fn check_includes(repo: Repo, includes: Vec<str>, allow: Vec<str>) needs { std.sys.Fs } fails { BsapError } {
+    for path in includes {
+        check_plain("--include", path)?
+        if path == ".git" || path.starts_with(".git/") { fail .Usage { why: "--include cannot take `$path`" } }
+        if denied(path, allow) is .Some(reason) && !leads_to_allowed(path, allow) { fail .Fenced { path: path.clone(), reason: reason.clone() } }
+        if !present("${repo.top}/$path") { fail .MissingPath { path: path.clone() } }
+        // The folders above it may not be links; a link in its own place is judged when it is copied.
+        let up = std.path.parent(path) ?? ""
+        if up.is_empty() { continue }
+        let at = try { bsafe.pinned.resolve_safe(policy_for_folder(up, allow), repo.top, up)? } catch { e => fail .Usage { why: "--include `$path`: ${e.message()}" } }
+        if at.rel != up { fail .Usage { why: "--include `$path`: a folder on the way is a link" } }
+    }
+}
+
+/// Whether `path` is a file or a link of the commit.
+pub fn tracked_at(g: Git, repo: Repo, base: str, path: str) -> bool needs { std.sys.Process } fails { BsapError } {
+    let row = g.run(repo.top, ["ls-tree", "-z", "--full-tree", base.clone(), "--", path.clone()])?
+    row.starts_with("100") || row.starts_with("120")
+}
+
+/// Fails for an `--allow` that would change nothing: it has to name a tracked file, or a file in an include.
+priv fn check_allows(g: Git, repo: Repo, ask: CreateAsk, base: str) needs { std.sys.Process, std.sys.Fs } fails { BsapError } {
+    for path in ask.allow {
+        check_plain("--allow", path)?
+        if tracked_at(g, repo, base, path)? { continue }
+        let seen = try { std.sys.Fs.lstat("${repo.top}/$path")? } catch { std.sys.IoError { .. } => fail .MissingPath { path: path.clone() } }
+        if seen.kind is .Dir { fail .Usage { why: "--allow names one file, and `$path` is a folder" } }
+        let included = false
+        for include in ask.includes { if path == include || path.starts_with("$include/") { included = true } }
+        if !included { fail .Usage { why: "`$path` is not in the commit; --allow lets it in only together with an --include" } }
+    }
+}
+
+priv fn warnings_for(plan: TreePlan, count: CopyCount) -> Vec<str> {
+    let out: Vec<str> = []
+    if plan.submodules.len() > 0 { out.push("${plan.submodules.len()} submodules are empty; run `git submodule update --init` in the worktree") }
+    if plan.filtered > 0 { out.push("${plan.filtered} files go through a git filter and were written by git, not cloned") }
+    if plan.secrets.len() > 0 { out.push("${plan.secrets.len()} tracked secrets were left out and marked skip-worktree; see --allow") }
+    if count.links_refused > 0 { out.push("${count.links_refused} links lead outside and were left out; see --keep-external-links") }
+    out
+}
+
+priv struct Built { report: CreateReport, folder: str, tree: str }
+
+/// Registers the worktree and fills it, all inside the staging folder.
+priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Setup) -> Built
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
+{
+    let native = can_clone(repo.top, setup.dir)
+    if !native && !ask.allow_fallback { fail .Unsupported { why: "no clones from the repository to `${ask.dest}`" } }
+    g.step("staging")
+    let tree = "${setup.dir}/${std.path.file_name(to) ?? "tree"}"
+    let _ = g.run(repo.top, [
+        "worktree", "add", "--no-checkout", "--detach", "--lock", "--reason", setup_reason(setup.id), tree.clone(), base.clone(),
+    ])?
+    g.step("registered")
+    let .Some(folder) = git_folder(repo.common, tree) else { fail .Git { step: "worktree add", detail: "the new worktree has no git folder" } }
+    write_note(folder, Note { base: base.clone(), created_ms: wall_ms(), spare: ask.spare, includes: ask.includes.clone(), allow: ask.allow.clone() })?
+    let _ = g.run(tree, ["-c", "index.version=2", "-c", "core.splitIndex=false", "read-tree", base.clone()])?
+    let sparse_text = g.ask(tree, ["config", "--type=bool", "--get", "core.sparseCheckout"])? ?? ""
+    let sparse = sparse_text.trim() == "true"
+    let plan = plan_tree(g, repo, tree, ask.allow)?
+    let count = CopyCount {}
+    let cloned = clone_tracked(repo, tree, plan, ask)?
+    g.step("cloned")
+    let paths = [file.path.clone() for file in plan.clone]
+    seed_index(folder, paths, [one.seed for one in cloned])?
+    let wrong = Set.new<str>()
+    for path in finish_tree(g, tree, plan, sparse)? { let _ = wrong.insert(path.clone()) }
+    for i in 0..cloned.len() {
+        if cloned[i].outcome is .Done { native, size } && !wrong.contains(plan.clone[i].path) { count.file(native, size) }
+    }
+    for path in plan.secrets { count.secret(path) }
+    let rules = CopyRules {
+        allow: ask.allow.clone(), allow_fallback: ask.allow_fallback, keep_external_links: ask.keep_external_links, into_worktree: true,
+    }
+    for path in ask.includes {
+        let up = std.path.parent(path) ?? ""
+        if !up.is_empty() { make_dirs("$tree/$up")? }
+        copy_fenced(repo.top, path, tree, rules, mut count)?
+    }
+    let warnings = warnings_for(plan, count)
+    let report = CreateReport {
+        ok: true, worktree_path: to.clone(), branch: ask.branch.clone(), base: base.clone(), cow_supported: native,
+        files_cloned_cow: count.files_cloned_cow, files_copied_fallback: count.files_copied_fallback,
+        files_written_by_git: wrong.len(), bytes_logical: count.bytes_logical, links_created: count.links_created,
+        links_refused: count.links_refused, secrets_skipped: count.secrets_skipped, others_skipped: count.others_skipped,
+        submodules_empty: plan.submodules.len(), filtered_files: plan.filtered, sparse, elapsed_ms: 0,
+        secret_paths: count.secret_paths, refused_links: count.refused_links, warnings,
+    }
+    Built { report, folder, tree }
+}
+
+/// A worktree that is filled but not published yet.
+pub struct Ready {
+    pub tree: str,
+    /// Its git folder.
+    pub folder: str,
+    pub branch: str,
+    pub spare: bool,
+}
+
+/// Points a finished worktree at its place and puts it there with one rename. The branch, if any,
+/// exists already. After the rename only the setup lock is left to remove, and `sweep` does that too if this
+/// process dies first.
+pub fn install(g: Git, r: Ready, to: str)
+    needs { std.sys.Fs, std.sys.Process } fails { BsapError }
+{
+    if !r.branch.is_empty() { let _ = g.run(r.tree, ["symbolic-ref", "-m", "bsap: on ${r.branch}", "HEAD", "refs/heads/${r.branch}"])? }
+    put_text("${r.folder}/gitdir", "$to/.git\n")?
+    g.step("ready")
+    publish(r.tree, to)?
+    g.step("published")
+    release_worktree(r.folder, r.spare)?
+}
+
+/// Takes the branch of a finished worktree and installs it, under the branch lock from the first look to the end.
+priv fn install_on_branch(g: Git, repo: Repo, r: Ready, base: str, to: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BsapError }
+{
+    let turn = lock_branches(repo)?
+    defer std.sys.Fs.Lock.release(move turn)
+    let made = take_branch(g, repo, r.branch, base)?
+    errdefer { if made { let _ = drop_branch(g, repo, r.branch, base) } }
+    install(g, r, to)?
+}
+
+/// Makes a worktree. The destination appears complete or not at all.
+pub fn create(g: Git, repo: Repo, ask: CreateAsk) -> CreateReport
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
+{
+    let start = std.perf.now_ns()
+    let _ = sweep(repo.common)?
+    let to = fresh_path(ask.dest)?
+    check_includes(repo, ask.includes, ask.allow)?
+    let base = choose_base(g, repo, ask)?
+    check_allows(g, repo, ask, base)?
+    let common: Option<str> = .Some(repo.common.clone())
+    let setup = Setup.plan(common, std.path.parent(to) ?? "/")?
+    let fd = setup.start()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let done = try {
+        let built = build(g, repo, ask, to, base, setup)?
+        let ready = Ready { tree: built.tree.clone(), folder: built.folder.clone(), branch: ask.branch.clone(), spare: ask.spare }
+        if ask.branch.is_empty() { install(g, ready, to)? } else { install_on_branch(g, repo, ready, base, to)? }
+        built.report
+    }
+    let ended = try setup.settle(common, mut Swept { setups_removed: 0, worktrees_finished: 0 })
+    let report = done?
+    ended?
+    report.elapsed_ms = ms_since(start)
+    report
+}
+
+@derive(std.Json)
+pub struct RemoveReport { pub ok: bool, pub removed: str, pub branch_kept: str, pub elapsed_ms: u64 }
+
+/// Removes a linked worktree and keeps its branch. git refuses one with changes unless `force` is set.
+pub fn remove(g: Git, path: str, force: bool) -> RemoveReport
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { BsapError }
+{
+    let start = std.perf.now_ns()
+    let repo = Repo.open(g, path)?
+    let asked = std.sys.Fs.resolve(path) ?? ""
+    if asked != repo.top { fail .BadDest { why: "`$path` is not the top folder of a worktree" } }
+    if git_folder(repo.common, repo.top) is .None { fail .BadDest { why: "`$path` is the main worktree, not a linked one" } }
+    let _ = sweep(repo.common)?
+    let branch: str = ""
+    for row in worktree_rows(g, repo.common)? { if row.path == repo.top { branch = row.branch.clone() } }
+    let args: Vec<str> = ["worktree", "remove"]
+    if force { args.push("--force") }
+    args.push("--")
+    args.push(repo.top.clone())
+    let _ = g.run(repo.common, args)?
+    RemoveReport { ok: true, removed: repo.top.clone(), branch_kept: branch, elapsed_ms: ms_since(start) }
+}
+
+/// All worktrees of a repository, with what bsap knows about them.
+pub fn list(g: Git, repo: Repo) -> Vec<WorktreeRow> needs { std.sys.Fs, std.sys.Process } fails { BsapError } {
+    let rows = worktree_rows(g, repo.top)?
+    for i in 0..rows.len() {
+        let .Some(folder) = git_folder(repo.common, rows[i].path) else { continue }
+        rows[i].managed = present("$folder/bsap.json")
+        if lock_reason(folder) == SPARE_REASON { rows[i].kind = "spare" }
+    }
+    rows
+}

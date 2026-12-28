@@ -1,0 +1,186 @@
+namespace bsap
+
+// The only place that starts git. Hooks and the file-system monitor stay off, and variables that point git
+// at another repository are dropped, so bsap works the same from inside a hook.
+
+/// Set to a step name, this ends the process with SIGKILL at that step. Only the torture suite uses it.
+pub const STOP_VAR: str = "BSAP_TORTURE_STOP_AT"
+
+const REPO_VARS: [str; 9] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
+]
+
+priv fn is_repo_var(name: str) -> bool {
+    for known in REPO_VARS { if name == known { return true } }
+    false
+}
+
+pub struct Git {
+    pub env: Vec<str>,
+    pub stop_at: str,
+}
+
+pub fn Git.load() -> Git needs { std.sys.Env } {
+    let env: Vec<str> = []
+    let stop_at: str = ""
+    for pair in std.sys.Env.vars() {
+        if is_repo_var(pair.0) || pair.0 == "LC_ALL" { continue }
+        if pair.0 == STOP_VAR { stop_at = pair.1.clone(); continue }
+        env.push("${pair.0}=${pair.1}")
+    }
+    env.push("LC_ALL=C")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    Git { env, stop_at }
+}
+
+/// A place where the torture suite can kill bsap.
+pub fn Git.step(g: Git, name: str) needs { std.sys.Process } {
+    if g.stop_at != name { return }
+    if (try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.sys.SIGKILL)) is .Err(_) { std.sys.Process.exit(1) }
+}
+
+priv fn Git.command(g: Git, dir: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    cmd.args = [
+        "-C", dir.clone(), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+        "-c", "worktree.useRelativePaths=false", "-c", "advice.detachedHead=false",
+    ]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.env = .Some(g.env.clone())
+    cmd
+}
+
+priv fn first_line(text: str) -> str {
+    for line in text.lines() { if !line.trim().is_empty() { return line.trim().clone() } }
+    "no message"
+}
+
+/// Runs git and gives its status with its raw output.
+priv fn Git.raw(g: Git, dir: str, args: Vec<str>) -> std.sys.BytesOutput needs { std.sys.Process } fails { BsapError } {
+    let out = try { std.sys.run_bytes(g.command(dir, args), 1_073_741_824)? } catch {
+        std.sys.IoError { path: _, kind } => fail io_failure("start", "git", kind)
+    }
+    if out.truncated { fail .Git { step: args[0].clone(), detail: "more than 1 GiB of output" } }
+    out
+}
+
+/// Runs git, which has to end with status 0, and gives its output as text.
+pub fn Git.run(g: Git, dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { BsapError } {
+    let out = g.raw(dir, args)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail .Git { step: args[0].clone(), detail: first_line(std.sys.decode_utf8_lossy(out.stderr)) }
+    }
+    try { std.text.from_utf8(out.stdout)? } catch {
+        std.Malformed { .. } => fail .Git { step: args[0].clone(), detail: "a name is not UTF-8" }
+    }
+}
+
+/// The output when git says yes, `.None` when it exits with 1. Anything else is a failure.
+pub fn Git.ask(g: Git, dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } fails { BsapError } {
+    let out = g.raw(dir, args)?
+    match out.status {
+        .Code { code: 0 } => .Some(std.sys.decode_utf8_lossy(out.stdout)),
+        .Code { code: 1 } => .None,
+        _ => fail .Git { step: args[0].clone(), detail: first_line(std.sys.decode_utf8_lossy(out.stderr)) },
+    }
+}
+
+/// Runs git with `input` on its standard input.
+pub fn Git.feed(g: Git, dir: str, args: Vec<str>, input: str) -> str needs { std.sys.Process } fails { BsapError } {
+    try {
+        let child = std.sys.spawn_stdin(g.command(dir, args))?
+        let sent = try child.write_all(input)
+        let out = std.sys.PipeChild.close(move child)?
+        // git closes its input early only when it fails, and then its own message is the better one.
+        if out.status != (std.sys.Exit.Code { code: 0 }) {
+            fail BsapError.Git { step: args[0].clone(), detail: first_line(out.stderr) }
+        }
+        sent?
+        out.stdout
+    } catch {
+        std.sys.IoError { path: _, kind } => fail io_failure("talk to", "git", kind),
+        _ => ?,
+    }
+}
+
+/// The parts of `-z` output.
+pub fn nul_parts(text: str) -> Vec<str> { [part.clone() for part in text.split("\0") if !part.is_empty()] }
+
+pub struct Repo {
+    /// The worktree that files are cloned from.
+    pub top: str,
+    /// The `.git` folder that all worktrees share.
+    pub common: str,
+    pub head: str,
+}
+
+pub fn Repo.open(g: Git, path: str) -> Repo needs { std.sys.Process, std.sys.Fs } fails { BsapError } {
+    let here = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => fail .MissingPath { path: path.clone() } }
+    if !(std.sys.Fs.exists(here) ?? false) { fail .MissingPath { path: path.clone() } }
+    let text = try {
+        g.run(here, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "HEAD^{commit}"])?
+    } catch {
+        BsapError.Git { step: _, detail } => fail .NotARepo { why: detail.clone() },
+        _ => ?,
+    }
+    let lines = text.lines()
+    if lines.len() != 3 { fail .NotARepo { why: "unexpected answer from git" } }
+    try { Repo { top: std.sys.Fs.resolve(lines[0])?, common: std.sys.Fs.resolve(lines[1])?, head: lines[2].clone() } }
+    catch { std.sys.IoError { path: at, kind } => fail io_failure("resolve", at, kind) }
+}
+
+/// The commit a name stands for.
+pub fn Repo.commit(r: Repo, g: Git, name: str) -> str needs { std.sys.Process } fails { BsapError } {
+    if name.is_empty() || name.starts_with("-") { fail .BadRef { name: name.clone() } }
+    try { g.run(r.top, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$name^{commit}"])?.trim().clone() }
+    catch { BsapError.Git { .. } => fail .BadRef { name: name.clone() }, _ => ? }
+}
+
+pub struct Tracked { pub mode: str, pub oid: str, pub path: str }
+
+/// The entries of the index in `dir`, without unmerged ones.
+pub fn index_entries(g: Git, dir: str) -> Vec<Tracked> needs { std.sys.Process } fails { BsapError } {
+    let out: Vec<Tracked> = []
+    for line in nul_parts(g.run(dir, ["ls-files", "-s", "-z"])?) {
+        let tab = line.find("\t") ?? 0
+        let head = line[0..tab].clone().split(" ")
+        if tab == 0 || head.len() != 3 { fail .Git { step: "ls-files", detail: "unexpected output" } }
+        if head[2] == "0" { out.push(Tracked { mode: head[0].clone(), oid: head[1].clone(), path: line[tab + 1..line.len()].clone() }) }
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct WorktreeRow {
+    pub path: str,
+    pub head: str,
+    pub branch: str,
+    /// `main`, `worktree` or `spare`.
+    pub kind: str,
+    /// Whether bsap made it.
+    pub managed: bool,
+    pub locked: bool,
+    pub missing: bool,
+}
+
+/// What git knows about its worktrees; the main one comes first.
+pub fn worktree_rows(g: Git, dir: str) -> Vec<WorktreeRow> needs { std.sys.Process } fails { BsapError } {
+    let rows: Vec<WorktreeRow> = []
+    for part in nul_parts(g.run(dir, ["worktree", "list", "--porcelain", "-z"])?) {
+        if part.starts_with("worktree ") {
+            let kind = if rows.is_empty() { "main" } else { "worktree" }
+            rows.push(WorktreeRow {
+                path: part[9..part.len()].clone(), head: "", branch: "", kind, managed: false, locked: false, missing: false,
+            })
+            continue
+        }
+        if rows.is_empty() { continue }
+        let last = rows.len() - 1
+        if part.starts_with("HEAD ") { rows[last].head = part[5..part.len()].clone() }
+        if part.starts_with("branch refs/heads/") { rows[last].branch = part[18..part.len()].clone() }
+        if part == "locked" || part.starts_with("locked ") { rows[last].locked = true }
+        if part == "prunable" || part.starts_with("prunable ") { rows[last].missing = true }
+    }
+    rows
+}

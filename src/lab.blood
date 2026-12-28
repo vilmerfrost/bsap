@@ -1,0 +1,201 @@
+namespace bsap
+
+// The bench for the torture suite: real processes, real git repositories and real volumes in a temporary
+// folder. Every check runs the built program itself and reads its JSON.
+
+/// A hang watchdog, not a speed limit.
+const WATCHDOG_S: u64 = 120
+
+pub struct Flaw { pub why: str }
+
+pub struct Lab {
+    pub program: str,
+    pub root: str,
+    pub git: Git,
+}
+
+pub struct Ran { pub status: std.sys.Exit, pub out: str, pub err: str }
+
+pub fn need(good: bool, why: str) fails { Flaw } { if !good { fail Flaw { why: why.clone() } } }
+
+priv fn io_flaw(path: str, kind: std.sys.IoKind) -> Flaw { Flaw { why: "$path: ${std.sys.IoKind.message(kind)}" } }
+
+/// git without the settings of this machine, so that the checks give the same answer everywhere.
+pub fn Lab.open(root: str) -> Lab needs { std.sys.Env, std.sys.Process } fails { Flaw } {
+    let g = Git.load()
+    let env = [pair.clone() for pair in g.env if !pair.starts_with("GIT_")]
+    for pair in [
+        "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=bsap", "GIT_COMMITTER_NAME=bsap",
+        "GIT_AUTHOR_EMAIL=bsap@example.invalid", "GIT_COMMITTER_EMAIL=bsap@example.invalid",
+    ] { env.push(pair.clone()) }
+    let program = try { std.sys.Process.self_path()? } catch { std.sys.IoError { path, kind } => fail io_flaw(path, kind) }
+    Lab { program, root: root.clone(), git: Git { env, stop_at: "" } }
+}
+
+pub fn Lab.command(lab: Lab, args: Vec<str>, stop_at: str) -> std.sys.Command {
+    let cmd = std.sys.command(lab.program)
+    for arg in args { cmd.args.push(arg.clone()) }
+    let env = lab.git.env.clone()
+    if !stop_at.is_empty() { env.push("$STOP_VAR=$stop_at") }
+    cmd.env = .Some(env)
+    cmd.timeout_ns = WATCHDOG_S * 1_000_000_000
+    cmd
+}
+
+pub fn Lab.start(lab: Lab, cmd: std.sys.Command) -> Ran needs { std.sys.Process } fails { Flaw } {
+    let done = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { path, kind } => fail io_flaw(path, kind) }
+    Ran { status: done.status, out: done.stdout, err: done.stderr }
+}
+
+/// Runs bsap with `--json`; it has to end with `exit`.
+pub fn Lab.bsap(lab: Lab, args: Vec<str>, exit: u8) -> str needs { std.sys.Process } fails { Flaw } {
+    let full = args.clone()
+    full.push("--json")
+    let r = lab.start(lab.command(full, ""))?
+    need(r.status == (std.sys.Exit.Code { code: exit }), "bsap ${args[0]} should end with $exit, got ${r.status}: ${r.out.trim()} ${r.err.trim()}")?
+    r.out
+}
+
+/// Runs bsap until it kills itself at `step`.
+pub fn Lab.crash(lab: Lab, args: Vec<str>, step: str) needs { std.sys.Process } fails { Flaw } {
+    let r = lab.start(lab.command(args, step))?
+    need(r.status == (std.sys.Exit.Signal { number: 9 }), "bsap was not killed at step `$step`: ${r.status} ${r.err.trim()}")?
+}
+
+pub fn Lab.g(lab: Lab, dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Flaw } {
+    try { lab.git.run(dir, args)? } catch { e => fail Flaw { why: e.message() } }
+}
+
+pub fn put(path: str, text: str) needs { std.sys.Fs } fails { Flaw } {
+    try { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?; std.sys.Fs.write_atomic(path, text)? }
+    catch { std.sys.IoError { path: at, kind } => fail io_flaw(at, kind) }
+}
+
+pub fn get(path: str) -> str needs { std.sys.Fs } fails { Flaw } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { path: at, kind } => fail io_flaw(at, kind),
+        std.Malformed { .. } => fail Flaw { why: "$path is not text" },
+    }
+}
+
+pub fn link(text: str, at: str) needs { std.sys.Fs } fails { Flaw } {
+    try { std.sys.Fs.symlink(text, at)? } catch { std.sys.IoError { path, kind } => fail io_flaw(path, kind) }
+}
+
+pub fn folder(path: str) needs { std.sys.Fs } fails { Flaw } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { path: at, kind } => fail io_flaw(at, kind) }
+}
+
+pub fn move_to(from: str, to: str) needs { std.sys.Fs } fails { Flaw } {
+    try { std.sys.Fs.rename(from, to)? } catch { std.sys.IoError { path, kind } => fail io_flaw(path, kind) }
+}
+
+/// Overwrites the first bytes in place, which is what copy-on-write has to keep apart.
+pub fn scribble(path: str, text: str) needs { std.sys.Fs } fails { Flaw } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.write_at(fd, 0, text)?
+    } catch { std.sys.IoError { path: at, kind } => fail io_flaw(at, kind) }
+}
+
+pub fn names(path: str) -> Vec<str> needs { std.sys.Fs } fails { Flaw } {
+    let all = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { path: at, kind } => fail io_flaw(at, kind) }
+    [entry.name.clone() for entry in all]
+}
+
+/// Every regular file below `path`, as paths from there.
+pub fn files_below(path: str) -> Vec<str> needs { std.sys.Fs } fails { Flaw } {
+    let out: Vec<str> = []
+    let todo: Vec<str> = [""]
+    while !todo.is_empty() {
+        let at = todo.pop() ?? ""
+        let all = try { std.sys.Fs.list("$path/$at")? } catch { std.sys.IoError { path: p, kind } => fail io_flaw(p, kind) }
+        for entry in all {
+            let rel = if at.is_empty() { entry.name.clone() } else { "$at/${entry.name}" }
+            match entry.kind { .Dir => todo.push(rel), .File => out.push(rel), .Symlink | .Other => {} }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Nothing of bsap's own is left in a folder.
+pub fn no_trash(path: str) needs { std.sys.Fs } fails { Flaw } {
+    for name in names(path)? { need(!name.starts_with(".bsap") && !name.starts_with(".bcow"), "left over in the folder: $name")? }
+}
+
+/// A repository with one commit of whatever `fill` files are in place.
+pub fn Lab.repo(lab: Lab, dir: str) needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
+    folder(dir)?
+    let _ = lab.g(dir, ["init", "-q", "-b", "main"])?
+}
+
+pub fn Lab.commit(lab: Lab, dir: str) needs { std.sys.Process } fails { Flaw } {
+    let _ = lab.g(dir, ["add", "-A"])?
+    let _ = lab.g(dir, ["commit", "-q", "-m", "state"])?
+}
+
+/// A repository with `count` small tracked files.
+pub fn Lab.sample(lab: Lab, name: str, count: u64) -> str needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
+    let dir = "${lab.root}/$name"
+    lab.repo(dir)?
+    for i in 0..count { put("$dir/src/part${i % 7}/file$i.txt", "file $i\n")? }
+    lab.commit(dir)?
+    dir
+}
+
+pub fn Lab.is_clean(lab: Lab, dir: str) needs { std.sys.Process } fails { Flaw } {
+    let text = lab.g(dir, ["status", "--porcelain"])?
+    need(text.is_empty(), "git status in the worktree is not clean: ${text.trim()}")?
+}
+
+pub fn read_json<T: std.Json>(text: str) -> T fails { Flaw } {
+    try { std.json.decode<T>(text)? } catch { std.json.Bad { .. } => fail Flaw { why: "unexpected JSON: $text" } }
+}
+
+/// A volume of its own in an image file, mounted until `Volume.close`.
+pub linear struct Volume { priv mount: str, priv attached: bool }
+
+pub fn Volume.path(v: Volume) -> str { v.mount.clone() }
+
+priv fn Lab.tool(lab: Lab, program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Flaw } {
+    let cmd = std.sys.command(program)
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = WATCHDOG_S * 1_000_000_000
+    let r = lab.start(cmd)?
+    need(r.status == (std.sys.Exit.Code { code: 0 }), "$program failed: ${r.err.trim()}")?
+    r.out
+}
+
+/// macOS makes a disk image with the file system `kind`. Linux has a volume without clones in `/dev/shm`.
+pub fn Lab.volume(lab: Lab, name: str, kind: str, megabytes: u64) -> Volume needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
+    if std.os.target() is .Linux {
+        need(kind != "APFS", "this check needs APFS")?
+        let place = "/dev/shm/${std.path.file_name(lab.root) ?? "bsap"}-$name"
+        folder(place)?
+        return Volume { mount: place, attached: false }
+    }
+    let mount = "${lab.root}/$name-volume"
+    let image = "${lab.root}/$name.dmg"
+    folder(mount)?
+    let _ = lab.tool("hdiutil", ["create", "-quiet", "-size", "${megabytes}m", "-fs", kind.clone(), "-volname", "bsap-$name", image.clone()])?
+    let _ = lab.tool("hdiutil", ["attach", "-quiet", "-nobrowse", "-mountpoint", mount.clone(), image])?
+    Volume { mount, attached: true }
+}
+
+pub fn Volume.close(move v: Volume, lab: Lab) needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
+    let Volume { mount, attached } = move v
+    if attached { let _ = lab.tool("hdiutil", ["detach", "-quiet", "-force", mount])?; return }
+    try { std.sys.Fs.remove_tree(mount)? } catch { std.sys.IoError { path, kind } => fail io_flaw(path, kind) }
+}
+
+/// Used kilobytes on the volume that holds `path`, after everything has been written out.
+pub fn Lab.used_kb(lab: Lab, path: str) -> u64 needs { std.sys.Process } fails { Flaw } {
+    let _ = lab.tool("sync", [])?
+    let lines = lab.tool("df", ["-k", path.clone()])?.lines()
+    need(lines.len() >= 2, "unexpected answer from df")?
+    let cells = [cell.clone() for cell in lines[1].split(" ") if !cell.is_empty()]
+    need(cells.len() >= 3, "unexpected answer from df")?
+    std.num.parse_u64(cells[2]) catch { _ => fail Flaw { why: "unexpected answer from df" } }
+}
