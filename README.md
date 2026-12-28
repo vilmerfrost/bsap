@@ -130,12 +130,15 @@ saves disk space, and the pool saves the waiting. On an APFS volume of its own a
 - `create` and `pool` judge paths from the top of the repository. The folders above the repository do not count.
 - Use a quiet source for `--include` and `clone`: files are cloned one after the other. A file that is swapped meanwhile fails the run.
 - Owners, ACLs and special mode bits are not promised.
-- Tested on macOS with APFS and HFS+. **The Linux paths have not been run yet.** Windows is not supported.
+- Tested on macOS with APFS and HFS+. Linux ext4 without reflinks supports explicit byte fallback.
+  Strict clones on that filesystem return exit 5. Windows is not supported.
 
 ## Torture checks
 
 `./bsap torture-check --all` runs the built program against real repositories, processes and disk images. A check that
-cannot run counts as failed.
+cannot run counts as failed. On Linux, set `TMPDIR` to a directory on a quiet, dedicated filesystem
+with reflinks enabled, such as Btrfs or XFS. The disk check compares volume-wide `df` readings, so
+other writes can distort the result. The refusal and fallback checks also need writable `/dev/shm`.
 
 1. Native clones, no byte copies
 2. Strict mode on a volume without clones
@@ -148,7 +151,7 @@ cannot run counts as failed.
 9. Submodules, line endings and filters
 10. Secrets in includes, in the commit, and under other names
 11. Refusals, other volumes, and six creates for one place
-12. Disk use, measured on a fresh APFS volume
+12. Disk use on a fresh APFS volume on macOS or the selected temporary volume on Linux
 13. Folders of secrets as the source of a clone, by name, through a link and as `.`
 14. 28 races of two processes for one branch: `claim`, `create`, and one of each
 15. Harmless names that look like secrets, and `--allow`

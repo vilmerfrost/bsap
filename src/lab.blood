@@ -154,7 +154,7 @@ pub fn read_json<T: std.Json>(text: str) -> T fails { Flaw } {
     try { std.json.decode<T>(text)? } catch { std.json.Bad { .. } => fail Flaw { why: "unexpected JSON: $text" } }
 }
 
-/// A volume of its own in an image file, mounted until `Volume.close`.
+/// A mounted disk image on macOS or a scratch directory on Linux, owned until `Volume.close`.
 pub linear struct Volume { priv mount: str, priv attached: bool }
 
 pub fn Volume.path(v: Volume) -> str { v.mount.clone() }
@@ -168,11 +168,12 @@ priv fn Lab.tool(lab: Lab, program: str, args: Vec<str>) -> str needs { std.sys.
     r.out
 }
 
-/// macOS makes a disk image with the file system `kind`. Linux has a volume without clones in `/dev/shm`.
+/// macOS makes a disk image of the requested kind. On Linux, TMPDIR selects the volume
+/// for measuring clone savings. Use /dev/shm for checks that require a separate volume.
 pub fn Lab.volume(lab: Lab, name: str, kind: str, megabytes: u64) -> Volume needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
     if std.os.target() is .Linux {
-        need(kind != "APFS", "this check needs APFS")?
-        let place = "/dev/shm/${std.path.file_name(lab.root) ?? "bsap"}-$name"
+        let place = if kind == "APFS" { "${lab.root}/$name-volume" }
+                    else { "/dev/shm/${std.path.file_name(lab.root) ?? "bsap"}-$name" }
         folder(place)?
         return Volume { mount: place, attached: false }
     }
