@@ -1,13 +1,13 @@
 namespace bsap
 
-// The fenced copy. Every name goes through `bsafe` before `bcow` sees it, and `bcow` opens each folder of a
+// The filtered copy. Every name goes through `bsafe` before `bcow` sees it, and `bcow` opens each folder of a
 // path without following links. A folder that is swapped for a link in between makes the copy fail.
 
 /// How many refused paths a report lists by name. The counts are always complete.
 const LISTED: u64 = 50
 
 pub struct CopyRules {
-    /// Names that are left out: an exact name at any depth, or an exact path from the root.
+    /// Globs for a name at any depth or a path from the root.
     pub skip: Vec<str> = [],
     /// Files that pass although their name is fenced: exact paths from the root, as `--allow` gives them.
     pub allow: Vec<str> = [],
@@ -21,6 +21,8 @@ pub struct CopyRules {
 }
 
 pub struct CopyCount {
+    pub directory_clone: bool = false,
+    pub bytes_measured: bool = true,
     pub files_cloned_cow: u64 = 0,
     pub files_copied_fallback: u64 = 0,
     pub bytes_logical: u64 = 0,
@@ -220,9 +222,14 @@ priv fn visit(root: str, move rel: str, dest: str, rules: CopyRules, mut walk: W
 {
     let leaf_start = try { rel.rfind("/")? + 1 } catch { std.NotFound { .. } => 0 }
     let leaf: view str = rel[leaf_start..]
-    if rules.skip.contains(leaf) || rules.skip.contains(rel) { return }
     if rules.into_worktree && leaf == ".git" { count.others_skipped += 1; return }
     let seen = try { std.sys.Fs.lstat("$root/$rel")? } catch { std.sys.IoError { path: _, kind } => fail io_failure("look at", rel, kind) }
+    if skipped(rules.skip, rel, leaf) {
+        // A skip pattern must not hide a fenced file's identity from the
+        // later check of its other names.
+        if seen.kind is .File && seen.nlink > 1 && rules.denied(rel) is .Some(_) { walk.secrets.push(seen.file_id()) }
+        return
+    }
     if rules.denied(rel) is .Some(_) && !(seen.kind is .Dir && leads_to_allowed(rel, rules.allow)) {
         count.secret(rel)
         if seen.kind is .File { walk.secrets.push(seen.file_id()) }
@@ -294,6 +301,7 @@ pub fn copy_fenced(root: str, start: str, dest: str, rules: CopyRules, mut count
 }
 
 pub struct CloneAsk {
+    pub trust_cache: bool = false,
     pub from: str,
     pub to: str,
     pub rules: CopyRules,
@@ -330,17 +338,22 @@ priv fn fill_clone(g: Git, ask: CloneAsk, from: str, to: str, setup: Setup, mut 
 {
     let rules = ask.rules.clone()
     rules.above = from.clone()
-    let native = can_clone(from, setup.dir)
-    if !native && !ask.rules.allow_fallback { fail .Unsupported { why: "no clones from `${ask.from}` to `${ask.to}`" } }
     let tree = "${setup.dir}/tree"
-    make_dirs(tree)?
     g.step("staging")
-    copy_fenced(from, "", tree, rules, mut count)?
+    let native = true
+    if directory_copy(from, setup.dir, rules, ask.trust_cache)? is .Some(measured) {
+        count = measured.clone()
+    } else {
+        native = can_clone(from, setup.dir)
+        if !native && !rules.allow_fallback { fail .Unsupported { why: "no clones from `${ask.from}` to `${ask.to}`" } }
+        make_dirs(tree)?
+        copy_fenced(from, "", tree, rules, mut count)?
+    }
     g.step("ready")
     let mode = try { std.sys.Fs.lstat(from)?.mode.to_u32() & 511 } catch { std.sys.IoError { path: _, kind } => fail io_failure("look at", from, kind) }
     // macOS does not move a folder that its owner cannot write to, so that mode has to wait.
     let writable = (mode & 128) != 0
-    if writable { set_mode(tree, mode)? }
+    if writable || count.directory_clone { set_mode(tree, mode | 128)? }
     publish(tree, to)?
     if !writable { set_mode(to, mode)? }
     native
@@ -369,12 +382,18 @@ pub fn clone_folder(g: Git, ask: CloneAsk) -> (CopyCount, bool, str)
 {
     let from = try { std.sys.Fs.resolve(ask.from)? } catch { std.sys.IoError { .. } => fail .MissingPath { path: ask.from.clone() } }
     check_source(ask.from, from)?
-    let kind = try { std.sys.Fs.lstat(from)?.kind } catch { std.sys.IoError { .. } => fail .MissingPath { path: ask.from.clone() } }
-    if !(kind is .Dir) { fail .BadDest { why: "`${ask.from}` is not a folder" } }
+    let source = try { std.sys.Fs.lstat(from)? } catch { std.sys.IoError { .. } => fail .MissingPath { path: ask.from.clone() } }
+    if !(source.kind is .Dir) { fail .BadDest { why: "`${ask.from}` is not a folder" } }
     check_clone_allows(from, ask.rules.allow)?
     let to = fresh_path(ask.to)?
     if to.starts_with("$from/") || from == "/" { fail .BadDest { why: "the destination lies inside the source" } }
     let beside = std.path.parent(to) ?? "/"
+    check_outside(source, beside)?
+    if ask.trust_cache {
+        if ask.rules.keep_external_links { fail .Usage { why: "--trust-cache conflicts with --keep-external-links" } }
+        check_cache_path(ask.from, from)?
+        check_cache_path(std.path.parent(ask.to) ?? ".", beside)?
+    }
     let _ = sweep_clones(beside)?
     let setup = Setup.plan(.None, beside)?
     let fd = setup.start()?

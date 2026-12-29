@@ -1,6 +1,6 @@
 namespace bsap
 
-// `bsap torture-check`: fifteen ways to break a worktree tool. A check that cannot run here fails; it never
+// `bsap torture-check`: seventeen ways to break a worktree tool. A check that cannot run here fails; it never
 // counts as passed.
 
 /// Made up, and searched for in every copy that must not hold a secret.
@@ -12,7 +12,7 @@ pub struct CheckRow { pub number: u64, pub name: str, pub passed: bool, pub deta
 @derive(std.Json)
 pub struct TortureReport { pub ok: bool, pub passed: u64, pub total: u64, pub checks: Vec<CheckRow> }
 
-const NAMES: [str; 15] = [
+const NAMES: [str; 17] = [
     "native copy-on-write clones",
     "strict mode never fakes a clone",
     "edits stay on their side",
@@ -28,6 +28,8 @@ const NAMES: [str; 15] = [
     "a folder of secrets is no source",
     "one branch, one worktree",
     "harmless names and --allow",
+    "directory clones and cache boundaries",
+    "tracked config exceptions in .bsapallow",
 ]
 
 priv fn check_native(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
@@ -386,6 +388,8 @@ priv fn check_secrets(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fai
     // `../.env` leads out of a plain folder clone, so it is a refused link there.
     need(c.secrets_skipped + c.links_refused == secrets, "the folder clone skipped ${c.secrets_skipped}")?
     no_marker("${lab.root}/secrets-copy")?
+    let _ = lab.bsap(["clone", "$repo/deps", "${lab.root}/secrets-glob", "--skip", "*.pem"], 0)?
+    no_marker("${lab.root}/secrets-glob")?
     let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "1", "--include", "deps"], 0)?
     let _ = lab.bsap(["pool", "claim", repo.clone(), "${lab.root}/secrets-claimed"], 0)?
     no_marker("${lab.root}/secrets-claimed")?
@@ -523,6 +527,8 @@ priv fn run_check(lab: Lab, number: u64) -> str needs { std.sys.Fs, std.sys.Proc
         13 => check_fenced_sources(lab)?,
         14 => check_branch_races(lab)?,
         15 => check_allow(lab)?,
+        16 => check_directory_clone(lab)?,
+        17 => check_repo_patterns(lab)?,
         _ => fail Flaw { why: "there is no check $number" },
     }
 }

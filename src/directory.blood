@@ -1,0 +1,119 @@
+namespace bsap
+
+// Pin every path component. O_NOFOLLOW on a whole path only protects its leaf.
+priv fn descend(move parent: std.os.DirFd, part: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    defer std.os.DirFd.close_quiet(move parent)
+    parent.open_dir_at_nofollow(part)?
+}
+
+priv fn open_folder(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_nofollow(if path.starts_with("/") { "/" } else { "." })?
+    for part in path.split("/") {
+        if !part.is_empty() && part != "." { dir = descend(move dir, part)? }
+    }
+    move dir
+}
+
+priv fn check_cache_path(path: str, resolved: str) needs { std.os.Libc, std.sys.Fs } fails { BsapError } {
+    // Darwin's standard /tmp and /var aliases are common in temporary paths.
+    let actual = if std.os.target() is .MacOs && (path == "/tmp" || path.starts_with("/tmp/") || path == "/var" || path.starts_with("/var/")) {
+        "/private$path"
+    } else { path.clone() }
+    let same: Option<bool> = try {
+        let dir = open_folder(actual)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let pinned = std.sys.stat_meta(dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?)
+        pinned.file_id() == std.sys.Fs.lstat(resolved)?.file_id()
+    }
+    if !(same is .Some(true)) { fail .BadDest { why: "--trust-cache requires real directories without symlinks" } }
+}
+
+// A string prefix misses aliases on case-insensitive volumes. Check ancestors
+// before making the staging directory, or it could become part of the source.
+priv fn check_outside(source: std.sys.Stat, beside: str) needs { std.sys.Fs } fails { BsapError } {
+    let path = beside.clone()
+    loop {
+        let parent = try { std.sys.Fs.lstat(path)? } catch {
+            std.sys.IoError { path: _, kind } => fail io_failure("check destination", path, kind)
+        }
+        if parent.file_id() == source.file_id() { fail .BadDest { why: "the destination lies inside the source" } }
+        if path == "/" { break }
+        path = std.path.parent(path) ?? "/"
+    }
+}
+
+// Directory cloning duplicates links, including ones pointing outside. Inspect
+// the private result before publish. Trust only waives secret-name checks on
+// plain entries. No per-file stat is needed for a trusted cache on APFS.
+priv fn inspect_directory(dir: std.os.DirFd, root: str, prefix: str, rules: CopyRules, trusted: bool, staged: bool, mut count: CopyCount) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno }
+{
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let .Some(entry) = cursor.next(dir, mut buf, 65536)? else { break }
+        let raw = buf.view_range(entry.name_off, entry.name_off + entry.name_len)
+        if trusted && entry.dtype == 8 {
+            if raw == b".git" || (try std.bytes.validate_utf8(raw)) is .Err(_) { return false }
+            count.files_cloned_cow += 1
+            continue
+        }
+        let .Ok(name) = try std.text.from_utf8_slice(raw) else { return false }
+        if name == ".git" || name.contains("\\") { return false }
+        let rel = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+        if !trusted && rules.denied(rel) is .Some(_) { return false }
+        match entry.dtype {
+            4 => {
+                let child = dir.open_dir_at_nofollow(name)?
+                defer std.os.DirFd.close_quiet(move child)
+                if !inspect_directory(child, root, rel, rules, trusted, staged, mut count)? { return false }
+            },
+            8 => {
+                if staged {
+                    let info = std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+                    if !(info.kind is .File) { return false }
+                    count.file(true, info.len)
+                }
+            },
+            10 => {
+                let .Ok(target) = try std.sys.Fs.read_link("$root/$rel") else { return false }
+                if target.starts_with("/") || !(judge_link(root, rel, target, rules) is .Keep) { return false }
+                count.links_created += 1
+            },
+            // Unknown entry types and special files need the per-file walker.
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn try_directory(from: str, stage: str, rules: CopyRules, trusted: bool) -> Option<CopyCount>
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs } fails { std.os.Errno }
+{
+    let source = open_folder(from)?
+    defer std.os.DirFd.close_quiet(move source)
+    let parent = open_folder(stage)?
+    defer std.os.DirFd.close_quiet(move parent)
+    if !trusted && !inspect_directory(source, from, "", rules, false, false, mut CopyCount {})? { return .None }
+    if std.os.target() is .MacOs {
+        let _ = bcow.CowSys.clone_at(source.raw_fd(), parent.raw_fd(), c"tree")?
+    } else { return .None }
+    // A concurrent writer could have added a fenced name after the first pass.
+    let result = parent.open_dir_at_nofollow("tree")?
+    defer std.os.DirFd.close_quiet(move result)
+    let count = CopyCount { directory_clone: true, bytes_measured: !trusted }
+    if !inspect_directory(result, "$stage/tree", "", rules, trusted, true, mut count)? { return .None }
+    .Some(count)
+}
+
+/// Leave filtering and unsupported directory operations to the existing bcow path.
+priv fn directory_copy(from: str, stage: str, rules: CopyRules, trusted: bool) -> Option<CopyCount>
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs } fails { BsapError }
+{
+    if !(std.os.target() is .MacOs) || !rules.skip.is_empty() || !one_volume(from, stage) { return .None }
+    // A volume may support regular-file clones only. Failure of the tree
+    // operation never grants permission to fall back to copying bytes.
+    let copied = try_directory(from, stage, rules, trusted) ?? .None
+    if copied is .None && present("$stage/tree") { wipe("$stage/tree")? }
+    copied
+}

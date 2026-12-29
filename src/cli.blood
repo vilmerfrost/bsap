@@ -1,8 +1,8 @@
 namespace bsap
 
-pub const VERSION: str = "2.5.0"
+pub const VERSION: str = "2.5.1"
 
-const HELP: str = r#"Use this instead of git worktree add or cp for copy-on-write worktrees and folders (bsap 2.5.0).
+const HELP: str = r#"Use this instead of git worktree add or cp for copy-on-write worktrees and folders (bsap 2.5.1).
 Use for disposable copies with explicit file exclusions. Start with a read-only list.
   bsap list . --json
   bsap create . ../work-copy --branch work-copy --json
@@ -10,6 +10,9 @@ Use for disposable copies with explicit file exclusions. Start with a read-only 
 
   bsap create <repo> <dest> [--branch NAME] [--from REF] [--include PATH]...
               [--allow PATH]... [--keep-external-links] [--allow-fallback] [--json]
+      .bsapallow takes relative paths or globs for tracked rule files
+      with "secret" in their name. It never allows untracked files.
+      Environment files and keys still need an explicit --allow PATH.
   bsap remove <worktree> [--force] [--json]
   bsap list [repo] [--branch PATTERN] [--limit N] [--json]
       Defaults to . and marks stale, missing and merged worktrees.
@@ -20,12 +23,15 @@ Use for disposable copies with explicit file exclusions. Start with a read-only 
               [--pool-dir DIR] [--json]
   bsap pool status <repo> [--pool-dir DIR] [--json]
   bsap pool gc <repo> [--max-age-hours N] [--pool-dir DIR] [--json]
-  bsap clone <src> <dst> [--skip NAME]... [--allow PATH]...
+  bsap clone <src> <dst> [--trust-cache] [--skip GLOB]... [--allow PATH]...
               [--keep-external-links] [--allow-fallback] [--json]
+      On APFS, --trust-cache skips secret scanning for pre-verified caches.
+      It can copy secrets and conflicts with --keep-external-links.
+      --skip uses the filtered copy on every platform.
   bsap torture-check [--all] [--only N] [--json]
   bsap --version | --help
 
-Secrets such as .env, *.pem and credentials.json are left out. --allow PATH lets one file
+By default .env, *.pem and credentials.json are left out. --allow PATH lets one file
 through, by its exact path below the source: --allow talk/slides.key
 Exit status: 0 done, 1 failed, 2 usage, 3 pool empty, 4 refused, 5 no copy-on-write.
 "#
@@ -94,6 +100,8 @@ priv fn counts_line(cloned: u64, copied: u64, secrets: u64) -> str {
 
 @derive(std.Json)
 pub struct CloneReport {
+    pub directory_clone: bool,
+    pub bytes_measured: bool,
     pub ok: bool,
     pub dest: str,
     pub cow_supported: bool,
@@ -126,14 +134,16 @@ priv fn run_create(g: Git, rest: Vec<str>) -> (str, str)
 priv fn run_clone(g: Git, rest: Vec<str>) -> (str, str)
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { BsapError }
 {
-    let a = Args.parse(rest, ["--skip", "--allow"], ["--allow-fallback", "--keep-external-links", "--json"])?
-    a.expect(2, "clone <src> <dst> [--skip NAME]... [--allow PATH]...")?
+    let a = Args.parse(rest, ["--skip", "--allow"], ["--trust-cache", "--allow-fallback", "--keep-external-links", "--json"])?
+    a.expect(2, "clone <src> <dst> [--trust-cache] [--skip GLOB]... [--allow PATH]...")?
+    if a.all("--skip").contains("") { fail .Usage { why: "--skip needs a glob" } }
     let start = std.perf.now_ns()
     let rules = CopyRules {
         skip: a.all("--skip"), allow: a.all("--allow"), allow_fallback: a.has("--allow-fallback"), keep_external_links: a.has("--keep-external-links"),
     }
-    let (c, native, to) = clone_folder(g, CloneAsk { from: a.words[0].clone(), to: a.words[1].clone(), rules })?
+    let (c, native, to) = clone_folder(g, CloneAsk { from: a.words[0].clone(), to: a.words[1].clone(), rules, trust_cache: a.has("--trust-cache") })?
     let r = CloneReport {
+        directory_clone: c.directory_clone, bytes_measured: c.bytes_measured,
         ok: true, dest: to, cow_supported: native, files_cloned_cow: c.files_cloned_cow, files_copied_fallback: c.files_copied_fallback,
         bytes_logical: c.bytes_logical, links_created: c.links_created, links_refused: c.links_refused,
         secrets_skipped: c.secrets_skipped, others_skipped: c.others_skipped, elapsed_ms: ms_since(start),

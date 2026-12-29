@@ -1,0 +1,98 @@
+namespace bsap
+
+// Match a complete component. Track reachable prefixes so repeated wildcards
+// cannot cause exponential backtracking. A question mark takes one scalar.
+priv fn component_match(pattern: str, name: str) -> bool {
+    if !pattern.contains("*") && !pattern.contains("?") { return pattern == name }
+    let chars: Vec<u32> = []
+    for c: u32 in name.chars() { chars.push(c) }
+    let matched = Vec.filled<bool>(chars.len() + 1, false)
+    matched[0] = true
+    for c: u32 in pattern.chars() {
+        if c == '*' {
+            for i in 0..chars.len() { matched[i + 1] = matched[i + 1] || matched[i] }
+        } else {
+            let i = chars.len()
+            while i > 0 {
+                i -= 1
+                matched[i + 1] = matched[i] && (c == '?' || c == chars[i])
+            }
+            matched[0] = false
+        }
+    }
+    matched[chars.len()]
+}
+
+/// Match the entire root-relative path. A component of ** spans zero or more folders.
+priv fn path_match(pattern: str, path: str) -> bool {
+    if !pattern.contains("*") && !pattern.contains("?") { return pattern == path }
+    let parts = path.split("/")
+    let matched = Vec.filled<bool>(parts.len() + 1, false)
+    matched[0] = true
+    for part in pattern.split("/") {
+        if part == "**" {
+            for i in 0..parts.len() { matched[i + 1] = matched[i + 1] || matched[i] }
+        } else {
+            let i = parts.len()
+            while i > 0 {
+                i -= 1
+                matched[i + 1] = matched[i] && component_match(part, parts[i])
+            }
+            matched[0] = false
+        }
+    }
+    matched[parts.len()]
+}
+
+priv fn skipped(patterns: Vec<str>, rel: str, leaf: str) -> bool {
+    for pattern in patterns {
+        if pattern.contains("/") {
+            if path_match(pattern, rel) { return true }
+        } else if component_match(pattern, leaf) { return true }
+    }
+    false
+}
+
+priv fn parse_allow(text: str) -> Vec<str> fails { BsapError } {
+    let patterns: Vec<str> = []
+    for line in text.lines() {
+        let path = line.trim()
+        if path.is_empty() || path.starts_with("#") { continue }
+        if path.contains("\\") || path.contains(":") || path.contains("\0") || path.split("/").contains("..") {
+            fail .Usage { why: ".bsapallow needs relative paths without parent components" }
+        }
+        check_plain(".bsapallow", path)?
+        patterns.push(move path)
+    }
+    patterns
+}
+
+priv fn repo_patterns(top: str) -> Vec<str> needs { std.sys.Fs } fails { BsapError } {
+    let path = "$top/.bsapallow"
+    let meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { path: _, kind: .NotFound } => return [],
+        std.sys.IoError { path: _, kind } => fail io_failure("inspect", path, kind),
+    }
+    if !(meta.kind is .File) { fail .Usage { why: ".bsapallow must be a regular file" } }
+    let file = try { bsafe.pinned.read_file_safe(policy([]), top, ".bsapallow", 65536)? }
+        catch { e => fail .Usage { why: "cannot read .bsapallow: ${e.message()}" } }
+    if file.rel != ".bsapallow" { fail .Usage { why: ".bsapallow changed during the read" } }
+    let text = try { std.text.from_utf8(file.bytes)? } catch {
+        std.Malformed { .. } => fail .Usage { why: ".bsapallow must be UTF-8" }
+    }
+    parse_allow(text)?
+}
+
+/// Keep environment, key and credential-directory denials even for a catch-all.
+priv fn repo_allowed(patterns: Vec<str>, path: str, reason: str) -> bool {
+    if patterns.is_empty() || (reason != "credential file" && reason != "secrets file") { return false }
+    if path.contains("\\") { return false }
+    // A broad glob must not grant access to authentication files such as
+    // .netrc or .npmrc, which share the same fence reason as secrets.toml.
+    let leaf = std.path.file_name(path) ?? ""
+    if !std.text.ascii_lower_str(leaf).contains("secret") { return false }
+    let up = std.path.parent(path) ?? ""
+    if !up.is_empty() && denied(up, []) is .Some(_) { return false }
+    for pattern in patterns { if path_match(pattern, path) { return true } }
+    false
+}

@@ -1,8 +1,8 @@
-# AGENTS.md: `bsap` v2.5.0
+# AGENTS.md: `bsap` v2.5.1
 
 Build with Blood 0.0.26. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
-Cloning moves file names into the copy queue after the hard-link check. Paths still pass the fence and are resolved again before copying.
+On APFS, `clone` scans the source and checks the staged directory clone before publishing. Only `--trust-cache` skips scanning ordinary names. Check links even then. `--skip GLOB` and Linux use the filtered per-file path. Only `create` reads `.bsapallow`. Git supplies matching tracked rule files from the commit. Keep these exceptions out of includes and the pool.
 
 `bsap list` defaults to the current checkout. `bsap list --branch 'topic/*' --limit 10 --json` applies a Git branch pattern before the positive limit. `total` counts matching worktrees and `count` counts those shown. Git-prunable or missing worktrees are marked stale. A merged branch has a tip reachable from the primary worktree HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.
 
@@ -19,18 +19,21 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 | `src/cli.blood` | Arguments, reports, exit status |
 | `src/worktree.blood` | `create`, `remove`, `list` |
 | `src/pool.blood` | `warm`, `claim`, `status`, `gc` |
-| `src/copy.blood` | The fenced copy and `clone` |
+| `src/copy.blood`, `src/directory.blood` | The fenced copy, APFS directory clones and link checks |
+| `src/patterns.blood` | Root-relative config exceptions and skip globs |
 | `src/verify.blood` | Hashes clones and fills in the index |
 | `src/setup.blood` | Staging folders, their lock files and the cleanup after a crash |
 | `src/git.blood` | The only place that starts git |
-| `src/lab.blood`, `src/torture.blood`, `src/torture_guards.blood` | The torture suite |
+| `src/lab.blood`, `src/torture*.blood` | The torture suite |
 | `package.blood`, `package.lock` | Pinned Git dependencies for `bcow` and `bsafe` (`.Fs`) and `btelemetry` (`.Clock`, `.Env`, `.Fs`, FFI) |
 
 ## Rules for changes
 
 - **0% Python.** Blood only: no other language, wrapper or test script.
 - Functions stay at 450 lines or less, with the smallest `needs` that works.
-- Every name passes `bsafe` before `bcow` opens it. No other code copies file content.
+- By default every source name passes `bsafe` before `bcow` opens it. The filtered path checks hard links before queuing files and resolves each path again before copying.
+- Keep `--trust-cache` opt-in. Never publish an escaping link. Report `bytes_measured: false` when a trusted directory clone skips file sizes.
+- Read `.bsapallow` as a pinned regular file. Only tracked regular files with secret-like config names qualify. Environment files, keys and credentials in protected folders still require exact CLI approval.
 - `policy` in `src/copy.blood` is the only place that makes a `FencePolicy`: `allow_env_examples` is on, and `--allow` becomes
   `allow_exact_paths`. An allowed path opens that one file, never a folder or the source of a clone.
 - `take_branch`, `drop_branch` and the `HEAD` of a new worktree belong under `lock_branches`. Take it before the pool lock, never after.
@@ -48,7 +51,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ```sh
 blood check && blood lint && blood test
-blood build --release -o ./bsap && ./bsap torture-check --all   # 15/15
+blood build --release -o ./bsap && ./bsap torture-check --all   # 17/17
 bsynth scan --repo . --json                                    # 0 hazards
 ```
 

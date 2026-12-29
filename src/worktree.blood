@@ -127,7 +127,7 @@ priv struct TreePlan {
     filtered: u64,
 }
 
-priv fn plan_tree(g: Git, repo: Repo, tree: str, allow: Vec<str>) -> TreePlan needs { std.sys.Process } fails { BsapError } {
+priv fn plan_tree(g: Git, repo: Repo, tree: str, allow: Vec<str>, patterns: Vec<str>) -> TreePlan needs { std.sys.Process } fails { BsapError } {
     let wanted = index_entries(g, tree)?
     let have = Map.new<str, str>()
     for entry in index_entries(g, repo.top)? { have.insert(entry.path.clone(), "${entry.mode} ${entry.oid}") }
@@ -135,7 +135,14 @@ priv fn plan_tree(g: Git, repo: Repo, tree: str, allow: Vec<str>) -> TreePlan ne
     let plan = TreePlan { clone: [], secrets: [], submodules: Set.new<str>(), filtered: filtered.len() }
     for entry in wanted {
         if entry.mode == "160000" { let _ = plan.submodules.insert(entry.path.clone()); continue }
-        if denied(entry.path, allow) is .Some(_) { plan.secrets.push(entry.path.clone()); continue }
+        if denied(entry.path, allow) is .Some(reason) {
+            // Only git can supply a repo exception, from the selected commit.
+            // Never open the working copy or extend --include permissions.
+            if !entry.mode.starts_with("100") || !repo_allowed(patterns, entry.path, reason) {
+                plan.secrets.push(entry.path.clone())
+            }
+            continue
+        }
         if !entry.mode.starts_with("100") || filtered.contains(entry.path) { continue }
         if have.get_view(entry.path) is .Some(same) && same == "${entry.mode} ${entry.oid}" { plan.clone.push(entry.clone()) }
     }
@@ -266,7 +273,8 @@ priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Set
     let _ = g.run(tree, ["-c", "index.version=2", "-c", "core.splitIndex=false", "read-tree", base.clone()])?
     let sparse_text = g.ask(tree, ["config", "--type=bool", "--get", "core.sparseCheckout"])? ?? ""
     let sparse = sparse_text.trim() == "true"
-    let plan = plan_tree(g, repo, tree, ask.allow)?
+    let patterns: Vec<str> = if ask.spare { [] } else { repo_patterns(repo.top)? }
+    let plan = plan_tree(g, repo, tree, ask.allow, patterns)?
     let count = CopyCount {}
     let cloned = clone_tracked(repo, tree, plan, ask)?
     g.step("cloned")

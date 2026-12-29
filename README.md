@@ -1,4 +1,4 @@
-# bsap v2.5.0
+# bsap v2.5.1
 
 ## Quick start for agents
 
@@ -6,7 +6,7 @@ Start with `bsap list . --json`. Use `bsap --version` to check the installed bui
 
 Use `bsap pool status . --json` before claiming a spare. Exit 3 means the pool is empty, 4 means refusal and 5 means the volume cannot clone. Choose `--allow-fallback` only when a byte copy is acceptable.
 
-Cloning moves file names into the copy queue after the hard-link check. Paths still pass the fence and are resolved again before copying.
+Use plain `bsap clone` for a checked copy. Reserve `--trust-cache` for a dependency cache you have already checked for secrets.
 
 `bsap list` defaults to the current checkout. `bsap list --branch 'topic/*' --limit 10 --json` applies a Git branch pattern before the positive limit. `total` counts matching worktrees and `count` counts those shown. Git-prunable or missing worktrees are marked stale. A merged branch has a tip reachable from the primary worktree HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.
 
@@ -24,7 +24,7 @@ bsap clone fixtures /tmp/run-1/fixtures
 ```
 
 - **Whole or not at all.** Work happens in a staging folder beside the destination. One rename publishes it.
-- **Secrets stay.** `.env`, `*.pem`, `*.p12`, `credentials.json`, private keys and the other names that `bsafe` fences are
+- **Default protection.** `.env`, `*.pem`, `*.p12`, `credentials.json`, private keys and the other names that `bsafe` fences are
   not cloned, also under a second hard link or behind a symbolic link. A folder such as `.gnupg` or `.ssh` is refused as a
   source. `.env.example`, `src/credentials.ts` and `docs/credentials.md` do come along, and `--allow PATH` lets one more file in.
 - **One branch, one worktree.** Two `bsap` processes that want the same branch at the same moment never both get it.
@@ -69,8 +69,8 @@ Every command takes `--json`. An unknown option is an error.
 | `pool claim <repo> <dest> [--branch NAME] [--allow PATH]...` | Hands over one spare |
 | `pool status <repo>` | Spares that are ready, and spares for other commits |
 | `pool gc <repo> [--max-age-hours N]` | Removes what crashed runs left and spares of that age (default 168 hours) |
-| `clone <src> <dst> [--skip NAME]... [--allow PATH]...` | Clones any folder; no git needed |
-| `torture-check [--all] [--only N]` | The fifteen checks below |
+| `clone <src> <dst> [--trust-cache] [--skip GLOB]... [--allow PATH]...` | Clones a folder without Git |
+| `torture-check [--all] [--only N]` | The seventeen checks below |
 
 `create`, `pool warm` and `clone` also take `--allow-fallback` and `--keep-external-links`. The `pool` commands take
 `--pool-dir`; the default is `bsap-pool` in the shared `.git` folder.
@@ -103,6 +103,50 @@ With `--json` an error is `{"ok":false,"error":"<code>","message":"...","exit":N
   or to a secret. A Python `.venv` needs this for its interpreter, and its scripts still name the old folder.
 - **Submodules** stay empty and are reported. Sparse checkouts stay sparse.
 - **Hooks** do not run.
+
+### Repository exceptions for tracked rules
+
+`create` reads `.bsapallow` from the source checkout. List only reviewed, public rules whose names
+trigger the secret fence. For example, a repository that documents secret detection can use
+
+```text
+# Public detection rules
+config/rules/secrets.toml
+docs/**/secret.yaml
+```
+
+Use one case-sensitive path or glob per line, relative to the repository root. Blank lines and lines
+starting with `#` are ignored. Use a regular UTF-8 file up to 64 KiB without symbolic or hard links.
+Absolute paths, `..` components, backslashes and drive prefixes are invalid.
+
+Git writes the matching regular file from the selected commit and leaves its index entry active.
+Only fenced config filenames containing `secret` qualify. Environment files, private keys, protected
+credential directories and other high-risk names still need an exact `--allow PATH`. The two options
+can be used together. Repository patterns never admit untracked files, even in an `--include`.
+Neither `clone` nor the pool uses these patterns.
+
+### Directory clones
+
+```sh
+bsap clone fixtures ../checked --skip '**/*.map' --json
+bsap clone node_modules ../deps --trust-cache --json
+```
+
+On APFS, `clone` checks source names with `bsafe` before asking `bcow` to clone a clean tree with
+one `fclonefileat` call. It checks the staged result again before publishing, so a newly added
+secret or escaping link cannot slip through. The source must exist and the destination must be
+a new name outside the source, with an existing parent.
+
+**Only use `--trust-cache` for pre-verified caches.** It skips the APFS secret scan and can copy
+secrets. It still checks the root, rejects symlinked paths and inspects staged directory entries
+for escaping links. It conflicts with `--keep-external-links`. JSON reports `directory_clone` and
+`bytes_measured`. Trusted directory clones count files, but skip individual size lookups.
+For these clones `bytes_measured` is false and `bytes_logical` is zero.
+
+`--skip`, entries that need filtering, and Linux use the fenced per-file copy. Linux tries
+`FICLONE` and requires `--allow-fallback` for a byte copy. A skip pattern without a slash
+matches names at any depth. Other skip patterns and all repository patterns match from the root.
+`*` and `?` match within a component. A whole `**` component spans zero or more components.
 
 `clone` keeps permission bits and leaves out sockets, devices and `.git` files that point at another worktree by an absolute path.
 
@@ -155,7 +199,7 @@ saves disk space, and the pool saves the waiting. On an APFS volume of its own a
 
 - The checks look at names and at the moment of the copy. A secret under a harmless name is cloned.
 - `create` and `pool` judge paths from the top of the repository. The folders above the repository do not count.
-- Use a quiet source for `--include` and `clone`: files are cloned one after the other. A file that is swapped meanwhile fails the run.
+- Use a quiet source for `--include` and `clone`. The per-file copy checks files individually and can fail if one changes during the run.
 - Owners, ACLs and special mode bits are not promised.
 - Tested on macOS with APFS and HFS+. Linux ext4 without reflinks supports explicit byte fallback.
   Strict clones on that filesystem return exit 5. Windows is not supported.
@@ -176,12 +220,14 @@ other writes can distort the result. The refusal and fallback checks also need w
 7. Races of claims for the same spare
 8. Case and Unicode in names
 9. Submodules, line endings and filters
-10. Secrets in includes, in the commit, and under other names
+10. Secrets in includes, in the commit, and under hard links even when a glob skips the fenced name
 11. Refusals, other volumes, and six creates for one place
 12. Disk use on a fresh APFS volume on macOS or the selected temporary volume on Linux
 13. Folders of secrets as the source of a clone, by name, through a link and as `.`
 14. 28 races of two processes for one branch: `claim`, `create`, and one of each
 15. Harmless names that look like secrets, and `--allow`
+16. Checked and trusted directory clones, copy isolation, skip globs, escaping links and invalid targets
+17. Tracked rule files, index flags, CLI exceptions, invalid patterns and blocked untracked files
 
 ## Dependencies
 
@@ -189,7 +235,7 @@ other writes can distort the result. The refusal and fallback checks also need w
 
 | Package | Commit | For |
 |---|---|---|
-| `bcow` | `aa6dc9384a54d14578baeac2a9197cfb1d3430e1` | The clone of one file; has a small C part (`allow_ffi: true`) |
+| `bcow` | `aa6dc9384a54d14578baeac2a9197cfb1d3430e1` | File clones and the macOS directory syscall (`allow_ffi: true`) |
 | `bsafe` | `bd21c96f58007b7b8d8dda26775241bd849f531b` | The names of secrets, and paths without links |
 | `btelemetry` | `eadbecc12be38da4d1345de07addf2e2ac8194b0` | Local CLI metrics and peak RSS |
 
@@ -198,6 +244,21 @@ To build from other places, change `url` in `package.blood` and run `blood pkg l
 MIT license.
 
 ## Release measurements
+
+On macOS arm64 with APFS, five runs per mode cloned 100 packages of 50 small JavaScript files
+each into fresh destinations. Median wall time includes launching the release binary with `--json`.
+Each result was compared with the source after timing.
+
+| 5,000 files | Median wall time |
+|---|---:|
+| 2.5.0 | 415.0 ms |
+| 2.5.1 checked | 74.3 ms |
+| 2.5.1 `--trust-cache` | 40.3 ms |
+
+One trusted run each took 125.1 ms for 10,000 files and 1,402.5 ms for 120,000 files.
+APFS still processes the directory entries. One syscall does not give constant-time cloning.
+
+### Earlier releases
 
 Clone 2,200 eight-byte files with long names into a fresh destination using `--allow-fallback --json`. The Mac used APFS clones and Linux used the ext4 byte fallback. Both builds used Blood 0.0.26. Each cell gives the median of seven runs from 2.0.0 to 2.5.0. Wall time includes process launch and the timing utility. Peak RSS comes from `/usr/bin/time -l` on macOS and GNU time on Linux.
 

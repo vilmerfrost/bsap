@@ -1,0 +1,67 @@
+namespace bsap
+
+priv fn check_directory_clone(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let root = lab.root.clone()
+    let src = "$root/node_modules"
+    put("$src/pkg/index.js", "one")?
+    put("$src/pkg/data.map", "two")?
+    let clean = read_json<CloneReport>(lab.bsap(["clone", src.clone(), "$root/scanned"], 0)?)?
+    need(clean.files_cloned_cow == 2 && clean.bytes_measured && clean.bytes_logical == 6, "wrong clean clone counts")?
+    if std.os.target() is .MacOs { need(clean.directory_clone, "clean tree missed the directory clone")? }
+    let cache = read_json<CloneReport>(lab.bsap(["clone", src.clone(), "$root/cache", "--trust-cache"], 0)?)?
+    need(cache.files_cloned_cow == 2 && cache.files_copied_fallback == 0, "cache clone was incomplete")?
+    if std.os.target() is .MacOs { need(cache.directory_clone && !cache.bytes_measured, "cache missed the directory clone")? }
+    scribble("$root/cache/pkg/index.js", "new")?
+    need(get("$src/pkg/index.js")? == "one", "cache write changed source")?
+    put("$src/pkg/.env", MARKER)?
+    let filtered = read_json<CloneReport>(lab.bsap(["clone", src.clone(), "$root/filtered", "--skip", "**/*.map", "--trust-cache"], 0)?)?
+    need(!filtered.directory_clone && filtered.secrets_skipped == 1 && files_below("$root/filtered")? == ["pkg/index.js"], "skip or fence bypassed")?
+    let normal = read_json<CloneReport>(lab.bsap(["clone", src.clone(), "$root/default"], 0)?)?
+    need(!normal.directory_clone && normal.secrets_skipped == 1, "secret did not force a filtered clone")?
+    no_marker("$root/default")?
+    put("$root/outside", MARKER)?
+    link("../../outside", "$src/pkg/escape")?
+    link("node_modules", "$root/alias")?
+    let escaped = read_json<CloneReport>(lab.bsap(["clone", src.clone(), "$root/guard", "--trust-cache"], 0)?)?
+    need(escaped.links_refused == 1 && !present("$root/guard/pkg/escape"), "cache published an escaping link")?
+    let _ = lab.bsap(["clone", "$root/alias", "$root/bad", "--trust-cache"], 4)?
+    let _ = lab.bsap(["clone", src.clone(), "$root/alias/bad", "--trust-cache"], 4)?
+    let _ = lab.bsap(["clone", src.clone(), "$root/cache", "--trust-cache"], 4)?
+    let _ = lab.bsap(["clone", "$root/absent", "$root/bad", "--trust-cache"], 1)?
+    let _ = lab.bsap(["clone", src.clone(), "$root/missing/dst", "--trust-cache"], 1)?
+    for op in ["clone", "create"] {
+        let e = read_json<ErrorReport>(lab.bsap([op.clone(), "--trust-cach"], 2)?)?
+        need(e.message.contains("--trust-cach"), "unknown flag was not named")?
+    }
+    no_trash(root)?
+    "clean and trusted clones isolated, globs applied, escapes refused"
+}
+
+priv fn check_repo_patterns(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let root = lab.root.clone()
+    let repo = lab.sample("rules", 1)?
+    let file = "config/rules/secrets.toml"
+    put("$repo/$file", "public")?
+    put("$repo/.bsapallow", "# public rules\n\nconfig/rules/secrets.toml\n.env\ncache/**\nkeys/*\n")?
+    for key in ["id_rsa", "id_ed25519", "test.key", "test.pem", ".env"] { put("$repo/keys/$key", MARKER)? }
+    put("$repo/slides.key", "slides")?
+    lab.commit(repo)?
+    put("$repo/$file", MARKER)?
+    put("$repo/.env", MARKER)?
+    put("$repo/cache/.env", MARKER)?
+    put("$repo/cache/secrets.toml", MARKER)?
+    put("$repo/cache/ok", "ok")?
+    let dest = "$root/tree"
+    let _ = lab.bsap(["create", repo.clone(), dest.clone(), "--allow", "slides.key", "--include", "cache"], 0)?
+    need(get("$dest/$file")? == "public" && get("$dest/slides.key")? == "slides", "repo and CLI exceptions did not combine")?
+    need(lab.g(dest, ["ls-files", "-t", "--", file.clone()])?.trim() == "H $file", "rule remains skip-worktree")?
+    need(files_below("$dest/cache")? == ["ok"] && !present("$dest/.env"), "an untracked exception slipped through")?
+    for key in ["id_rsa", "id_ed25519", "test.key", "test.pem", ".env"] {
+        need(!present("$dest/keys/$key"), "repo exception opened a key or environment file")?
+    }
+    let _ = lab.bsap(["create", repo.clone(), "$root/blocked", "--include", ".env"], 4)?
+    put("$repo/.bsapallow", "../secrets.toml\n")?
+    let _ = lab.bsap(["create", repo, "$root/invalid"], 2)?
+    need(!present("$root/blocked") && !present("$root/invalid"), "refusal published a tree")?
+    "committed rules checked out, CLI exception kept, untracked secrets and tracked keys blocked"
+}

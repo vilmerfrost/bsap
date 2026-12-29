@@ -1,6 +1,6 @@
 Package {
     name: "bsap"
-    version: "2.5.0"
+    version: "2.5.1"
     toolchain: "0.0.26"
     entry: "bsap.main"
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]

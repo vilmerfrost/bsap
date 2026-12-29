@@ -1,5 +1,82 @@
 namespace bsap
 
+test "repo patterns are relative, anchored and case sensitive" {
+    let patterns = parse_allow("  # rules\r\n\n config/**/secret?.toml \r\n.env\n")?
+    assert patterns.len() == 2
+    assert path_match(patterns[0], "config/secrets.toml")
+    assert path_match(patterns[0], "config/sub/rules/secreté.toml")
+    assert !path_match(patterns[0], "Config/sub/secrets.toml")
+    assert !path_match("*.toml", "sub/secrets.toml")
+    for path in [".env", ".env.local", "secret.pem", "secret.key", "id_ed25519", "id_rsa", ".npmrc", ".ssh/secrets.toml"] {
+        assert !repo_allowed(["**"], path, denied(path, []) ?? "unfenced")
+    }
+    assert repo_allowed(["**"], "é.SECRET", denied("é.SECRET", []) ?? "unfenced")
+    assert skipped(["*.toml"], "sub/secrets.toml", "secrets.toml")
+    assert !skipped(["sub/*.toml"], "sub/more/secrets.toml", "secrets.toml")
+    for bad in ["/abs", "..", "a/../b", "../key", "C:/bad", "a\\b", "foo\0bar"] {
+        assert (try parse_allow(bad)) is .Err(.Usage { .. })
+    }
+}
+
+test "create reads only committed rules and never extends an include with repo patterns" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-allow")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let lab = Lab.open(root)?
+        let dir = lab.sample("from", 1)?
+        let file = "config/rules/secrets.toml"
+        put("$dir/$file", "rules")?
+        put("$dir/.bsapallow", "config/**/secret*.toml\n.env\nlocal/**\n*.pem\n")?
+        put("$dir/test.pem", MARKER)?
+        lab.commit(dir)?
+        put("$dir/$file", "edited")?
+        put("$dir/.env", MARKER)?
+        put("$dir/local/.env", MARKER)?
+        put("$dir/local/secrets.toml", MARKER)?
+        let repo = Repo.open(lab.git, dir)?
+        let dest = "$root/to"
+        let _ = create(lab.git, repo, CreateAsk { dest: dest.clone(), includes: ["local"], allow_fallback: true })?
+        assert get("$dest/$file")? == "rules"
+        assert lab.g(dest, ["ls-files", "-t", "--", file.clone()])?.trim() == "H $file"
+        assert !present("$dest/.env") && !present("$dest/test.pem") && names("$dest/local")?.is_empty()
+        let illegal = CreateAsk { dest: "$root/illegal", includes: [".env"], allow_fallback: true }
+        assert (try create(lab.git, repo, illegal)) is .Err(.Fenced { .. })
+        move_to("$dir/.bsapallow", "$dir/rules")?
+        link("rules", "$dir/.bsapallow")?
+        assert (try repo_patterns(dir)) is .Err(.Usage { .. })
+    }
+}
+
+test "trusted clone still checks links, filters and missing paths" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-cache")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let g = Git.load()
+        let ask = CloneAsk { from: "$root/from", to: "$root/to", trust_cache: true, rules: CopyRules { allow_fallback: true } }
+        assert (try clone_folder(g, ask)) is .Err(.MissingPath { .. })
+        put("$root/from/pkg/index", "ok")?
+        put("$root/from/pkg/.env", MARKER)?
+        let (cache, _, _) = clone_folder(g, ask)?
+        if std.os.target() is .MacOs {
+            assert cache.directory_clone && !cache.bytes_measured && present("$root/to/pkg/.env")
+        } else {
+            assert !cache.directory_clone && cache.secrets_skipped == 1
+        }
+        assert (try clone_folder(g, ask)) is .Err(.DestExists { .. })
+        ask.to = "$root/filtered"
+        ask.rules.skip = ["pkg/ind*"]
+        let (filtered, _, _) = clone_folder(g, ask)?
+        assert filtered.secrets_skipped == 1 && names("$root/filtered/pkg")?.is_empty()
+        ask.rules.skip = []
+        ask.to = "$root/links"
+        link("../../target", "$root/from/pkg/escape")?
+        let (links, _, _) = clone_folder(g, ask)?
+        assert links.links_refused == 1 && !present("$root/links/pkg/escape")
+    }
+}
+
 // Fast tests of single parts. `bsap torture-check` runs the whole program.
 
 test "arguments: values, flags, repeats and what is refused" {
@@ -123,7 +200,7 @@ test "the fence keeps harmless names, and an allowed path opens nothing beside i
     assert denied("talk/other.key", allow) is .Some(_)
     assert denied(".aws/real", allow) is .Some(_)
     assert leads_to_allowed(".aws", allow) && !leads_to_allowed(".aw", allow) && !leads_to_allowed(".aws/sample", allow)
-    let in_kube = CopyRules { above: "/home/me/.kube" }
+    let in_kube = CopyRules { above: "/fixture/.kube" }
     assert in_kube.denied("config") is .Some(_)
     assert in_kube.denied("notes.txt") is .None
     assert CopyRules {}.denied("config") is .None
