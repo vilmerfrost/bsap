@@ -32,10 +32,25 @@ bsap clone fixtures /tmp/run-1/fixtures
 - **Honest numbers.** Clones and byte copies are counted apart. Without copy-on-write bsap stops with status 5,
   unless you pass `--allow-fallback`.
 
+## Local telemetry
+
+The CLI uses [btelemetry 0.1.0](https://github.com/vilmerfrost/btelemetry/tree/eadbecc12be38da4d1345de07addf2e2ac8194b0).
+Source builds need a C11 compiler for its peak RSS shim. The dependency has
+`.Clock`, `.Env`, `.Fs` and FFI access. Each invocation logs a timestamp,
+the tool and a known command name, the project basename, elapsed time, peak RSS,
+stdout bytes, estimated tokens and exit code. It omits arguments, full paths and
+output content.
+
+Run `bloodtools stats --tool bsap` to read the local log. It defaults to
+`$XDG_CACHE_HOME/bloodtools/telemetry.jsonl` or `~/.cache/bloodtools/telemetry.jsonl`.
+Set `BLOODTOOLS_TELEMETRY_FILE` to a dedicated file in a trusted directory.
+Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
+`BLOODTOOLS_NO_TELEMETRY=1` to skip recording.
+
 ## Build
 
-You need Blood `0.0.26`, a C11 compiler and Git 2.36 or newer. `bcow` and `bsafe` are Git dependencies at locked commits;
-see [Dependencies](#dependencies).
+You need Blood `0.0.26`, a C11 compiler and Git 2.36 or newer. `bcow`, `bsafe` and `btelemetry` are Git dependencies at locked commits.
+See [Dependencies](#dependencies).
 
 ```sh
 blood pkg fetch && blood build --release -o ./bsap
@@ -170,12 +185,13 @@ other writes can distort the result. The refusal and fallback checks also need w
 
 ## Dependencies
 
-Both are `.Git` dependencies in `package.blood`, limited to `caps: [.Fs]`, with their content hash in `package.lock`.
+`package.lock` pins the hash of each Git dependency. `bcow` and `bsafe` receive only `.Fs`.
 
 | Package | Commit | For |
 |---|---|---|
-| `bcow` | `d43af3c70d11a5d80111ce1fc1ad0a3961a1e5bf` | The clone of one file; has a small C part (`allow_ffi: true`) |
-| `bsafe` | `10988f99c004e7c8da0618a0b8f459b707205534` | The names of secrets, and paths without links |
+| `bcow` | `aa6dc9384a54d14578baeac2a9197cfb1d3430e1` | The clone of one file; has a small C part (`allow_ffi: true`) |
+| `bsafe` | `bd21c96f58007b7b8d8dda26775241bd849f531b` | The names of secrets, and paths without links |
+| `btelemetry` | `eadbecc12be38da4d1345de07addf2e2ac8194b0` | Local CLI metrics and peak RSS |
 
 To build from other places, change `url` in `package.blood` and run `blood pkg lock`.
 

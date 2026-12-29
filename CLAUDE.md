@@ -11,5 +11,5 @@ Cloning moves file names into the copy queue after the hard-link check. Paths st
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, `provide { std.sys.Host }` in `main.blood` and tests only, functions of 450 lines or less.
 3. Gate: `blood check && blood lint && blood test`, a release build, `./bsap torture-check --all` (`15/15`), then
    `bsynth scan --repo . --json`. No findings.
-4. `bcow` and `bsafe` are `.Git` dependencies at fixed commits. After a change of `rev` run `blood pkg lock` and update README.md.
+4. `bcow`, `bsafe` and `btelemetry` are `.Git` dependencies at fixed commits. After a change of `rev` run `blood pkg lock` and update README.md.
 5. [README.md](README.md) changes with the behavior, in the same commit.

@@ -17,5 +17,14 @@ Lock {
       hash: "blake3:d48adef95198c10bfe761948d36d2b4eb18a66d29fb807f44e765f7ff6803c01"
       caps: [.Fs]
     }
+    LockedDep {
+      name: "btelemetry"
+      url: "https://github.com/vilmerfrost/btelemetry.git"
+      version: "0.1.0"
+      commit: "eadbecc12be38da4d1345de07addf2e2ac8194b0"
+      hash: "blake3:5df061bf00a73b18fa103480f5fa588d71dc8ff92755dec900181ebfd92446e6"
+      caps: [.Clock, .Env, .Fs]
+      allow_ffi: true
+    }
   ]
 }

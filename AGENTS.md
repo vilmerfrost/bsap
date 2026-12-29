@@ -24,7 +24,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 | `src/setup.blood` | Staging folders, their lock files and the cleanup after a crash |
 | `src/git.blood` | The only place that starts git |
 | `src/lab.blood`, `src/torture.blood`, `src/torture_guards.blood` | The torture suite |
-| `package.blood`, `package.lock` | `bcow` and `bsafe` as `.Git` dependencies at fixed commits, each with `caps: [.Fs]` |
+| `package.blood`, `package.lock` | Pinned Git dependencies for `bcow` and `bsafe` (`.Fs`) and `btelemetry` (`.Clock`, `.Env`, `.Fs`, FFI) |
 
 ## Rules for changes
 
