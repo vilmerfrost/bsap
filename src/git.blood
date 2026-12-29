@@ -162,6 +162,8 @@ pub struct WorktreeRow {
     pub managed: bool,
     pub locked: bool,
     pub missing: bool,
+    pub stale: bool = false,
+    pub merged: bool = false,
 }
 
 /// What git knows about its worktrees; the main one comes first.
@@ -180,7 +182,7 @@ pub fn worktree_rows(g: Git, dir: str) -> Vec<WorktreeRow> needs { std.sys.Proce
         if part.starts_with("HEAD ") { rows[last].head = part[5..part.len()].clone() }
         if part.starts_with("branch refs/heads/") { rows[last].branch = part[18..part.len()].clone() }
         if part == "locked" || part.starts_with("locked ") { rows[last].locked = true }
-        if part == "prunable" || part.starts_with("prunable ") { rows[last].missing = true }
+        if part == "prunable" || part.starts_with("prunable ") { rows[last].missing = true; rows[last].stale = true }
     }
     rows
 }

@@ -1,11 +1,21 @@
-# bsap
+# bsap v2.5.0
+
+## Quick start for agents
+
+Start with `bsap list . --json`. Use `bsap --version` to check the installed build and `bsap list --help` for syntax. In managed repositories follow the local runner and approval rules. In other repositories, run the CLI directly. A missing command exits 2.
+
+Use `bsap pool status . --json` before claiming a spare. Exit 3 means the pool is empty, 4 means refusal and 5 means the volume cannot clone. Choose `--allow-fallback` only when a byte copy is acceptable.
+
+Cloning moves file names into the copy queue after the hard-link check. Paths still pass the fence and are resolved again before copying.
+
+`bsap list` defaults to the current checkout. `bsap list --branch 'topic/*' --limit 10 --json` applies a Git branch pattern before the positive limit. `total` counts matching worktrees and `count` counts those shown. Git-prunable or missing worktrees are marked stale. A merged branch has a tip reachable from the primary worktree HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.
 
 > **Inspired by [rtzll/sap](https://github.com/rtzll/sap)** by Christian Rotzoll (MIT), which showed that APFS clones make
 > git worktrees nearly free. `bsap` is an independent program in the same spirit, written from scratch on
 > `bcow` and `bsafe`. Its license is in [LICENSE](LICENSE), the notice of `sap` in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
 
 Git worktrees and folder copies that share their disk blocks with the original until one side changes. Pure Blood
-`0.0.25`; no Python. macOS (APFS `clonefile`) and Linux (`FICLONE`).
+`0.0.26`; no Python. macOS (APFS `clonefile`) and Linux (`FICLONE`).
 
 ```sh
 bsap create . ../fix-login --branch fix/login --include node_modules
@@ -24,7 +34,7 @@ bsap clone fixtures /tmp/run-1/fixtures
 
 ## Build
 
-You need Blood `0.0.25`, a C11 compiler and Git 2.36 or newer. `bcow` and `bsafe` are Git dependencies at locked commits;
+You need Blood `0.0.26`, a C11 compiler and Git 2.36 or newer. `bcow` and `bsafe` are Git dependencies at locked commits;
 see [Dependencies](#dependencies).
 
 ```sh
@@ -39,7 +49,7 @@ Every command takes `--json`. An unknown option is an error.
 |---|---|
 | `create <repo> <dest> [--branch NAME] [--from REF] [--include PATH]... [--allow PATH]...` | Makes a worktree |
 | `remove <worktree> [--force]` | Removes a linked worktree, keeps its branch. Git refuses one with changes unless `--force` |
-| `list <repo>` | All worktrees: `main`, `worktree` or `spare` |
+| `list [repo] [--branch PATTERN] [--limit N]` | Filter and count main, linked and spare worktrees |
 | `pool warm <repo> --count N [--include PATH]... [--allow PATH]...` | Fills the pool up to `N` spares for `HEAD` with these includes and allowed files |
 | `pool claim <repo> <dest> [--branch NAME] [--allow PATH]...` | Hands over one spare |
 | `pool status <repo>` | Spares that are ready, and spares for other commits |
@@ -107,6 +117,8 @@ With `--branch`, `create` and `claim` also hold one branch lock for the whole re
 the worktree is in place. The others wait up to 30 seconds and then find the branch taken. The kernel drops the lock when its
 process ends, so a crash leaves no stale lock. Git itself does not know this lock: `git worktree add` can still race with `bsap`.
 
+A repository lock serializes Git worktree registration so concurrent creates can safely use the same basename. Cloning runs outside that lock. Concurrent attempts to publish the same destination still have only one winner.
+
 After a crash the next `create`, `claim`, `remove` or `gc` in that repository cleans up; `clone` does so for its destination
 folder. A lock file held by the running process tells a live setup from a dead one. If the process died after the rename,
 the worktree is complete and only its lock is taken off. A branch made just before a crash can stay; the same command uses it again.
@@ -168,3 +180,14 @@ Both are `.Git` dependencies in `package.blood`, limited to `caps: [.Fs]`, with 
 To build from other places, change `url` in `package.blood` and run `blood pkg lock`.
 
 MIT license.
+
+## Release measurements
+
+Clone 2,200 eight-byte files with long names into a fresh destination using `--allow-fallback --json`. The Mac used APFS clones and Linux used the ext4 byte fallback. Both builds used Blood 0.0.26. Each cell gives the median of seven runs from 2.0.0 to 2.5.0. Wall time includes process launch and the timing utility. Peak RSS comes from `/usr/bin/time -l` on macOS and GNU time on Linux.
+
+| Host | Wall time (ms) | Peak RSS (KiB) |
+| --- | ---: | ---: |
+| macOS arm64 | 268.495 → 255.196 | 4992 → 4848 |
+| Linux x86_64 | 99.712 → 85.610 | 3968 → 3840 |
+
+Median Mac user plus system CPU increased from 1.68 s to 1.78 s. The profiler did not report allocation counters for this workload. Timings depend on host load.

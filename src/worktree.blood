@@ -239,6 +239,18 @@ priv fn warnings_for(plan: TreePlan, count: CopyCount) -> Vec<str> {
 
 priv struct Built { report: CreateReport, folder: str, tree: str }
 
+// Git picks a metadata directory from the basename, even in distinct staging
+// directories. Serialize this short step only. Never hold it while cloning.
+priv fn register_tree(g: Git, repo: Repo, setup: Setup, tree: str, base: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BsapError }
+{
+    let turn = wait_lock("${default_pool(repo.common)}/register", "Git worktree registration")?
+    defer std.sys.Fs.Lock.release(move turn)
+    let _ = g.run(repo.top, [
+        "worktree", "add", "--no-checkout", "--detach", "--lock", "--reason", setup_reason(setup.id), tree.clone(), base.clone(),
+    ])?
+}
+
 /// Registers the worktree and fills it, all inside the staging folder.
 priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Setup) -> Built
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
@@ -247,9 +259,7 @@ priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Set
     if !native && !ask.allow_fallback { fail .Unsupported { why: "no clones from the repository to `${ask.dest}`" } }
     g.step("staging")
     let tree = "${setup.dir}/${std.path.file_name(to) ?? "tree"}"
-    let _ = g.run(repo.top, [
-        "worktree", "add", "--no-checkout", "--detach", "--lock", "--reason", setup_reason(setup.id), tree.clone(), base.clone(),
-    ])?
+    register_tree(g, repo, setup, tree, base)?
     g.step("registered")
     let .Some(folder) = git_folder(repo.common, tree) else { fail .Git { step: "worktree add", detail: "the new worktree has no git folder" } }
     write_note(folder, Note { base: base.clone(), created_ms: wall_ms(), spare: ask.spare, includes: ask.includes.clone(), allow: ask.allow.clone() })?
@@ -375,7 +385,16 @@ pub fn remove(g: Git, path: str, force: bool) -> RemoveReport
 /// All worktrees of a repository, with what bsap knows about them.
 pub fn list(g: Git, repo: Repo) -> Vec<WorktreeRow> needs { std.sys.Fs, std.sys.Process } fails { BsapError } {
     let rows = worktree_rows(g, repo.top)?
+    // Compare every branch with the primary worktree in one Git traversal.
+    let merged = Set.new<str>()
+    if rows.len() > 1 && rows[0].head != "" {
+        let names = g.run(repo.top, ["for-each-ref", "--merged=${rows[0].head}", "--format=%(refname:strip=2)", "refs/heads"])?
+        for name in move names.lines() { let _ = merged.insert(move name) }
+    }
     for i in 0..rows.len() {
+        if i == 0 { continue }
+        rows[i].merged = merged.contains(rows[i].branch)
+        if !present(rows[i].path) { rows[i].missing = true; rows[i].stale = true; continue }
         let .Some(folder) = git_folder(repo.common, rows[i].path) else { continue }
         rows[i].managed = present("$folder/bsap.json")
         if lock_reason(folder) == SPARE_REASON { rows[i].kind = "spare" }

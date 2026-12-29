@@ -532,7 +532,7 @@ pub fn torture_check(raw: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError }
 {
     let picked = try { let a = Args.parse(raw, ["--only"], ["--all", "--json"])?; a.expect(0, "torture-check [--all] [--only N]")?; a.number("--only", 0)? } catch {
-        e => { std.sys.Stdio.eprintln("bsap: ${e.message()}"); return 2 }
+        e => { std.sys.Stdio.eprintln("bsap: ${e.message()}\nUsage: bsap torture-check [--all] [--only N] [--json]"); return 2 }
     }
     if picked > NAMES.len() { std.sys.Stdio.eprintln("bsap: there are ${NAMES.len()} checks"); return 2 }
     let json = raw.contains("--json")

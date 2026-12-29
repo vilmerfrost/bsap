@@ -215,10 +215,11 @@ priv struct Walk {
     secrets: Vec<Option<std.sys.FileId>>,
 }
 
-priv fn visit(root: str, rel: str, dest: str, rules: CopyRules, mut walk: Walk, mut count: CopyCount)
+priv fn visit(root: str, move rel: str, dest: str, rules: CopyRules, mut walk: Walk, mut count: CopyCount)
     needs { std.sys.Fs } fails { BsapError }
 {
-    let leaf = std.path.file_name(rel) ?? ""
+    let leaf_start = try { rel.rfind("/")? + 1 } catch { std.NotFound { .. } => 0 }
+    let leaf: view str = rel[leaf_start..]
     if rules.skip.contains(leaf) || rules.skip.contains(rel) { return }
     if rules.into_worktree && leaf == ".git" { count.others_skipped += 1; return }
     let seen = try { std.sys.Fs.lstat("$root/$rel")? } catch { std.sys.IoError { path: _, kind } => fail io_failure("look at", rel, kind) }
@@ -236,11 +237,11 @@ priv fn visit(root: str, rel: str, dest: str, rules: CopyRules, mut walk: Walk, 
         let mine = !rules.into_worktree || !present("$dest/$rel")
         make_dirs("$dest/$rel")?
         if mine { walk.modes.push((rel.clone(), seen.mode.to_u32() & 511)) }
-        walk.folders.push(rel.clone())
+        walk.folders.push(move rel)
         return
     }
     if leaf == ".git" && foreign_pointer(root, rel) { count.others_skipped += 1; return }
-    walk.files.push(Pending { rel: rel.clone(), id: if seen.nlink > 1 && !rules.allow.contains(rel) { seen.file_id() } else { .None } })
+    walk.files.push(Pending { id: if seen.nlink > 1 && !rules.allow.contains(rel) { seen.file_id() } else { .None }, rel: move rel })
 }
 
 priv fn set_mode(folder: str, mode: u32) needs { std.os.Libc } fails { BsapError } {
@@ -257,21 +258,22 @@ pub fn copy_fenced(root: str, start: str, dest: str, rules: CopyRules, mut count
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.tasks.Tasks } fails { BsapError }
 {
     let walk = Walk { folders: [], modes: [], files: [], secrets: [] }
-    if start.is_empty() { walk.folders.push("") } else { visit(root, start, dest, rules, mut walk, mut count)? }
+    if start.is_empty() { walk.folders.push("") } else { visit(root, start.clone(), dest, rules, mut walk, mut count)? }
     while !walk.folders.is_empty() {
         let folder = walk.folders.pop() ?? ""
         let listing = try { std.sys.Fs.list_lossless(if folder.is_empty() { root } else { "$root/$folder" })? } catch {
             std.sys.IoError { path: _, kind } => fail io_failure("list", folder, kind)
         }
         count.others_skipped += listing.invalid.len()
-        for entry in listing.entries {
-            let rel = if folder.is_empty() { entry.name.clone() } else { "$folder/${entry.name}" }
-            visit(root, rel, dest, rules, mut walk, mut count)?
+        for entry in move listing.entries {
+            let rel = if folder.is_empty() { move entry.name } else { "$folder/${entry.name}" }
+            visit(root, move rel, dest, rules, mut walk, mut count)?
         }
     }
-    let rels: Vec<str> = []
-    for file in walk.files {
-        if file.id is .Some(_) && walk.secrets.contains(file.id) { count.secret(file.rel) } else { rels.push(file.rel.clone()) }
+    // Transfer the paths only after the walk has collected every fenced file ID.
+    let rels = Vec.with_capacity<str>(walk.files.len())
+    for file in move walk.files {
+        if file.id is .Some(_) && walk.secrets.contains(file.id) { count.secret(file.rel) } else { rels.push(move file.rel) }
     }
     let done = clone_many(policy(rules.allow), root, rels, dest, rules.allow_fallback)
     for i in 0..rels.len() {
