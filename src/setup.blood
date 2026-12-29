@@ -118,6 +118,13 @@ pub fn git_folder(common: str, worktree: str) -> Option<str> needs { std.sys.Fs 
     }
     if !text.starts_with("gitdir: ") { return .None }
     let named = text[8..text.len()].trim().clone()
+    // The usual absolute pointer needs no realpath. Neither component below
+    // the canonical common directory may redirect us through a symlink.
+    let parent = "$common/worktrees"
+    if named.starts_with("$parent/") && named.len() > parent.len() + 1 && !named[parent.len() + 1..].contains("/") && named != "$parent/." && named != "$parent/.." {
+        if (try std.sys.Fs.lstat(parent)) is .Ok(p) && p.kind is .Dir &&
+            (try std.sys.Fs.lstat(named)) is .Ok(f) && f.kind is .Dir { return .Some(named) }
+    }
     let folder = std.sys.Fs.resolve(if named.starts_with("/") { named } else { "$worktree/$named" }) ?? ""
     if (std.path.parent(folder) ?? "") != "$common/worktrees" || !(std.sys.Fs.exists(folder) ?? false) { return .None }
     .Some(folder)

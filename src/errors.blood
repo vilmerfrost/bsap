@@ -13,7 +13,7 @@ pub enum BsapError {
     /// The caller named a secret itself.
     Fenced { path: str, reason: str },
     BranchTaken { branch: str, why: str },
-    PoolEmpty { base: str },
+    PoolEmpty { base: str, pool_dir: str, other_base: u64 },
     Busy { what: str },
     Git { step: str, detail: str },
     Io { step: str, path: str, why: str },
@@ -59,7 +59,7 @@ pub fn BsapError.message(e: BsapError) -> str {
         .Unsupported { why } => "copy-on-write is not available: $why (use --allow-fallback to copy bytes)",
         .Fenced { path, reason } => "`$path` is a secret and is not cloned: $reason",
         .BranchTaken { branch, why } => "branch `$branch` $why",
-        .PoolEmpty { base } => "no warm spare for ${short_id(base)}; run `bsap pool warm`",
+        .PoolEmpty { base, .. } => "no matching warm spare for ${short_id(base)}; run `bsap pool warm`",
         .Busy { what } => "$what is in use by another bsap",
         .Git { step, detail } => "git $step failed: $detail",
         .Io { step, path, why } => "cannot $step `$path`: $why",

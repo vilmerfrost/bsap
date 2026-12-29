@@ -1,8 +1,8 @@
 namespace bsap
 
-pub const VERSION: str = "2.5.2"
+pub const VERSION: str = "2.5.3"
 
-const HELP: str = r#"Use this instead of git worktree add or cp for copy-on-write worktrees and folders (bsap 2.5.2).
+const HELP: str = r#"Use this instead of git worktree add or cp for copy-on-write worktrees and folders (bsap 2.5.3).
 Use for disposable copies with explicit file exclusions. Start with a read-only list.
   bsap list . --json
   bsap create . ../work-copy --branch work-copy --json
@@ -14,16 +14,21 @@ Use for disposable copies with explicit file exclusions. Start with a read-only 
       with "secret" in their name. It never allows untracked files.
       Environment files and keys still need an explicit --allow PATH.
   bsap remove <worktree> [--force] [--json]
-  bsap list [repo] [--filter TEXT] [--branch TEXT] [--limit N] [--json]
+  bsap list [repo] [--filter TEXT] [--branch TEXT] [--stale] [--merged]
+              [--kind main|worktree|spare] [--limit N] [--json]
       Defaults to . and marks stale, missing and merged worktrees.
       --filter searches path, branch or repo name. --branch searches only
       branch names. Both ignore case for substrings. Git globs like 'topic/*' still work with --branch.
-      Both filters apply before the positive limit. JSON reports total matches and shown rows (also count).
+      All filters apply before the positive limit. --stale selects missing or prunable rows.
+      --merged selects linked branches reachable from the primary HEAD.
+      JSON includes repo, head, total matches and shown rows (also count).
       bsap list --filter login --branch fix --limit 10 --json
   bsap pool warm <repo> --count N [--include PATH]... [--allow PATH]...
               [--pool-dir DIR] [--keep-external-links] [--allow-fallback] [--json]
-  bsap pool claim <repo> <dest> [--branch NAME] [--allow PATH]...
-              [--pool-dir DIR] [--json]
+  bsap pool claim <repo> <dest> [--branch NAME] [--include PATH]...
+              [--allow PATH]... [--pool-dir DIR] [--json]
+      Select the oldest HEAD spare with every requested include and untracked allowance.
+      Exit 3 if no spare has those includes. JSON reports pool_dir, base and other_base.
   bsap pool status <repo> [--pool-dir DIR] [--json]
   bsap pool gc <repo> [--max-age-hours N] [--pool-dir DIR] [--json]
   bsap clone <src> <dst> [--trust-cache] [--skip GLOB]... [--allow PATH]...
@@ -61,7 +66,7 @@ pub fn Args.parse(raw: Vec<str>, options: Vec<str>, flags: Vec<str>) -> Args fai
         }
         let eq = arg.find("=") ?? arg.len()
         let name = arg[0..eq].clone()
-        if !options.contains(name) { fail .Usage { why: "unknown option `$name`; see `bsap --help`" } }
+        if !options.contains(name) { fail .Usage { why: "unknown option `$name`" } }
         if name != "--include" && name != "--allow" && name != "--skip" {
             for pair in out.options { if pair.0 == name { fail .Usage { why: "repeated option $name" } } }
         }
@@ -120,6 +125,12 @@ pub struct CloneReport {
     pub refused_links: Vec<str>,
 }
 
+priv fn path_note(mut text: str, label: str, paths: Vec<str>) {
+    if paths.is_empty() { return }
+    let names = [std.json.encode(path) for path in paths.view_of()[0..std.num.min(3, paths.len())]]
+    text.push("\n  note: $label: ${std.text.join(names, ", ")}")
+}
+
 priv fn run_create(g: Git, rest: Vec<str>) -> (str, str)
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
 {
@@ -131,6 +142,8 @@ priv fn run_create(g: Git, rest: Vec<str>) -> (str, str)
     })?
     let text = "${r.worktree_path}\n  ${counts_line(r.files_cloned_cow, r.files_copied_fallback, r.secrets_skipped)}, ${r.files_written_by_git} written by git, ${r.elapsed_ms} ms"
     for w in r.warnings { text.push("\n  note: $w") }
+    path_note(mut text, "skipped secrets", r.secret_paths)
+    path_note(mut text, "refused links", r.refused_links)
     (std.json.encode(r), text)
 }
 
@@ -154,11 +167,13 @@ priv fn run_clone(g: Git, rest: Vec<str>) -> (str, str)
     }
     let text = "${r.dest}\n  ${counts_line(r.files_cloned_cow, r.files_copied_fallback, r.secrets_skipped)}, ${r.elapsed_ms} ms"
     if r.links_refused > 0 { text.push("\n  note: ${r.links_refused} links lead outside and were left out; see --keep-external-links") }
+    path_note(mut text, "skipped secrets", r.secret_paths)
+    path_note(mut text, "refused links", r.refused_links)
     (std.json.encode(r), text)
 }
 
 @derive(std.Json)
-pub struct ListReport { pub ok: bool, pub worktrees: Vec<WorktreeRow>, pub total: u64, pub count: u64, pub shown: u64 }
+pub struct ListReport { pub ok: bool, pub repo: str, pub head: str, pub worktrees: Vec<WorktreeRow>, pub total: u64, pub count: u64, pub shown: u64 }
 
 priv fn folded(text: str) -> str {
     let out = std.text.with_capacity(text.len())
@@ -167,41 +182,59 @@ priv fn folded(text: str) -> str {
 }
 
 priv fn run_list(g: Git, rest: Vec<str>) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { BsapError } {
-    let a = Args.parse(rest, ["--filter", "--branch", "--limit"], ["--json"])?
-    if !a.words.is_empty() { a.expect(1, "list [repo] [--filter TEXT] [--branch TEXT] [--limit N] [--json]")? }
+    let a = Args.parse(rest, ["--filter", "--branch", "--kind", "--limit"], ["--json", "--merged", "--stale"])?
+    if !a.words.is_empty() { a.expect(1, "list [repo] [--filter TEXT] [--branch TEXT] [--kind KIND] [--stale] [--merged] [--limit N] [--json]")? }
     let limit = a.number("--limit", std.u64.MAX)?
     if limit == 0 { fail .Usage { why: "--limit needs a positive number" } }
+    let kind = a.one("--kind")?
+    if !kind.is_empty() && kind != "main" && kind != "worktree" && kind != "spare" {
+        fail .Usage { why: "--kind needs main, worktree or spare" }
+    }
+    let stale = a.has("--stale")
+    let merged = a.has("--merged")
     let filter = folded(a.one("--filter")?)
     let pattern = a.one("--branch")?
     let glob = pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
     let branch = if glob { "" } else { folded(pattern) }
-    let repo = Repo.open(g, if a.words.is_empty() { "." } else { a.words[0] })?
+    let repo = list_repo(g, if a.words.is_empty() { "." } else { a.words[0] })?
     let selected = Set.new<str>()
     if glob {
         let names = g.run(repo.top, ["branch", "--list", "--format=%(refname:strip=2)", "--", pattern.clone()])?
         for name in move names.lines() { let _ = selected.insert(move name) }
     }
-    let rows = list(g, repo)?
+    let rows = primary_rows(g, repo)?
+    let primary = if rows.is_empty() { repo.top.clone() } else { rows[0].path.clone() }
+    let head = if rows.is_empty() { repo.head.clone() } else { rows[0].head.clone() }
     // Git lists the primary checkout first even when invoked from a linked worktree.
     let repo_name = if rows.is_empty() { "" } else { std.path.file_name(rows[0].path) ?? "" }
     let search_rows = !filter.is_empty() && !folded(repo_name).contains(filter)
-    let shown: Vec<WorktreeRow> = []
-    let total: u64 = 0
+    let candidates: Vec<WorktreeRow> = []
     for row in move rows {
+        if !kind.is_empty() && kind != row.kind { continue }
         if glob && !selected.contains(row.branch) { continue }
         if search_rows || !branch.is_empty() {
             let name = folded(row.branch)
             if !branch.is_empty() && !name.contains(branch) { continue }
             if search_rows && !name.contains(filter) && !folded(row.path).contains(filter) { continue }
         }
+        if stale { check_missing(mut row); if !row.stale { continue } }
+        candidates.push(move row)
+    }
+    if merged { mark_merged(g, repo, head, mut candidates)? }
+    let shown: Vec<WorktreeRow> = []
+    let total: u64 = 0
+    for row in move candidates {
+        if merged && !row.merged { continue }
         total += 1
         if shown.len() < limit { shown.push(move row) }
     }
+    if !merged { mark_merged(g, repo, head, mut shown)? }
+    enrich(repo, mut shown, stale)
     let count = shown.len()
-    let r = ListReport { ok: true, worktrees: move shown, total, count, shown: count }
+    let r = ListReport { ok: true, repo: primary, head, worktrees: move shown, total, count, shown: count }
     let lines: Vec<str> = ["Worktrees: $count shown of $total"]
     for w in r.worktrees {
-        let label = if w.branch.is_empty() { short_id(w.head) } else { w.branch.clone() }
+        let label = if w.head.is_empty() && w.branch.is_empty() { "bare" } else if w.branch.is_empty() { short_id(w.head) } else { w.branch.clone() }
         let marks: str = ""
         if w.stale { marks.push(" [stale]") }
         if w.missing { marks.push(" [missing]") }
@@ -239,11 +272,11 @@ priv fn run_pool(g: Git, rest: Vec<str>) -> (str, str)
     let tail = rest.slice(1, rest.len())
     if rest[0] == "warm" { return run_warm(g, tail)? }
     if rest[0] == "claim" {
-        let a = Args.parse(tail, ["--branch", "--pool-dir", "--allow"], ["--json"])?
-        a.expect(2, "pool claim <repo> <dest> [--branch NAME] [--allow PATH]...")?
+        let a = Args.parse(tail, ["--branch", "--pool-dir", "--allow", "--include"], ["--json"])?
+        a.expect(2, "pool claim <repo> <dest> [--branch NAME] [--include PATH]... [--allow PATH]...")?
         let r = claim(g, ClaimAsk {
             repo: a.words[0].clone(), dest: a.words[1].clone(), branch: a.one("--branch")?, pool_dir: a.one("--pool-dir")?,
-            allow: a.all("--allow"),
+            allow: a.all("--allow"), includes: a.all("--include"),
         })?
         return (std.json.encode(r), "${r.worktree_path}\n  claimed in ${r.elapsed_ms} ms, ${r.spares_left} spares left")
     }
@@ -263,7 +296,31 @@ priv fn run_pool(g: Git, rest: Vec<str>) -> (str, str)
 }
 
 @derive(std.Json)
-pub struct ErrorReport { pub ok: bool, pub error: str, pub message: str, pub exit: u64 }
+pub struct ErrorReport {
+    pub ok: bool, pub error: str, pub message: str, pub exit: u64,
+    @std.Json(omit_empty) pub pool_dir: str = "",
+    @std.Json(omit_empty) pub base: str = "",
+    @std.Json(omit_empty) pub other_base: Option<u64> = .None,
+    @std.Json(omit_empty) pub branch: str = "",
+    @std.Json(omit_empty) pub reason: str = "",
+    @std.Json(omit_empty) pub hint: str = "",
+}
+
+priv fn error_report(e: BsapError) -> ErrorReport {
+    let r = ErrorReport { ok: false, error: e.code(), message: e.message(), exit: e.exit_status().to_u64() }
+    if e is .PoolEmpty { base, pool_dir, other_base } {
+        r.pool_dir = pool_dir.clone()
+        r.base = base.clone()
+        r.other_base = .Some(other_base)
+        r.hint = "Warm a spare at HEAD with the requested includes and allowances."
+    }
+    if e is .BranchTaken { branch, why } {
+        r.branch = branch.clone()
+        r.reason = why.clone()
+        r.hint = "Choose a free branch or omit --branch for a detached worktree."
+    }
+    r
+}
 
 priv fn dispatch(g: Git, raw: Vec<str>) -> (str, str)
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
@@ -277,6 +334,45 @@ priv fn dispatch(g: Git, raw: Vec<str>) -> (str, str)
         "clone" => run_clone(g, rest)?,
         _ => fail .Usage { why: "unknown command `${raw[0]}`; see `bsap --help`" },
     }
+}
+
+priv fn command_name(raw: Vec<str>) -> str {
+    if raw.is_empty() { return "" }
+    if raw[0] == "pool" {
+        if raw.len() > 1 {
+            for op in ["warm", "claim", "status", "gc"] { if raw[1] == op { return "pool $op" } }
+        }
+        return "pool"
+    }
+    for op in ["create", "remove", "list", "clone", "torture-check"] { if raw[0] == op { return op.clone() } }
+    ""
+}
+
+// The usage lines in HELP are the single source of option syntax.
+priv fn scoped_help(raw: Vec<str>) -> str {
+    let command = command_name(raw)
+    if command.is_empty() { return HELP }
+    let out: str = ""
+    let active = false
+    for line in HELP.lines() {
+        if line.starts_with("  bsap ") {
+            active = line.starts_with("  bsap $command ") && (line.contains("<") || line.contains("["))
+        } else if line.is_empty() { active = false }
+        if active { out.push("$line\n") }
+    }
+    out
+}
+
+priv fn report_error(raw: Vec<str>, e: BsapError) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let command = command_name(raw)
+    if e.exit_status() == 2 {
+        let target = if command.is_empty() { "bsap" } else { "bsap $command" }
+        std.sys.Stdio.eprintln("Usage: $target --help")
+    }
+    if raw.contains("--json") {
+        std.sys.Stdio.write_out("${std.json.encode(error_report(e))}\n")?
+    } else { std.sys.Stdio.eprintln("bsap: ${e.message()}") }
+    e.exit_status()
 }
 
 priv fn wants_help(raw: Vec<str>) -> bool {
@@ -299,7 +395,7 @@ test "show help before pool and copy operations but respect literal arguments" {
 test "list rejects invalid options before opening a repository" {
     provide { std.sys.Host } {
         let g = Git { env: [], stop_at: "" }
-        for flag in ["--filter", "--branch", "--limit"] {
+        for flag in ["--filter", "--branch", "--limit", "--kind"] {
             assert (try run_list(g, [flag.clone()])) is .Err(.Usage { .. })
             assert (try run_list(g, ["$flag="])) is .Err(.Usage { .. })
             assert (try run_list(g, [flag.clone(), "--json"])) is .Err(.Usage { .. })
@@ -334,10 +430,15 @@ test "list filters before limit and shows merged and prunable rows" {
         assert path.1.contains("1 shown of 1") && path.1.contains("$root/desk-two")
         let none = run_list(g, [repo.clone(), "--filter", "DESK-", "--branch", "one"])?
         assert none.1 == "Worktrees: 0 shown of 0"
+        let empty = std.json.decode<ListReport>(none.0)?
+        assert empty.repo == repo && empty.head == report.head && empty.head.len() == 40
+        let merged = run_list(g, [repo.clone(), "--kind", "worktree", "--merged", "--limit", "1"])?
+        assert merged == limited
         assert run_list(g, ["$root/desk-two", "--filter", "REPO"])? == run_list(g, [repo.clone()])?
         assert folded("Ångström").contains(folded("GSTRÖ"))
         std.sys.Fs.rename("$root/one","$root/moved")?
         let missing = run_list(g, [repo.clone(),"--branch","topic/one"])?
+        assert run_list(g, [repo.clone(), "--kind", "worktree", "--stale", "--merged"])? == missing
         assert missing.1.contains("[missing]") && missing.1.contains("[stale]")
     }
 }
@@ -347,21 +448,13 @@ pub fn run(raw: Vec<str>) -> u8
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
-    if raw.is_empty() { std.sys.Stdio.eprintln(HELP); return 2 }
-    if wants_help(raw) { std.sys.Stdio.write_out(HELP)?; return 0 }
+    if raw.is_empty() { return report_error(raw, .Usage { why: "choose a command" })? }
+    if wants_help(raw) { std.sys.Stdio.write_out(scoped_help(raw))?; return 0 }
     if raw.len() == 1 && raw[0] == "--version" { std.sys.Stdio.write_out("bsap $VERSION\n")?; return 0 }
     if raw[0] == "torture-check" { return torture_check(raw.slice(1, raw.len()))? }
     let json = raw.contains("--json")
     match try dispatch(Git.load(), raw) {
         .Ok((data, text)) => { std.sys.Stdio.write_out("${if json { data } else { text }}\n")?; 0 },
-        .Err(e) => {
-            let exit = e.exit_status()
-            if exit == 2 { std.sys.Stdio.eprintln(HELP) }
-            if json {
-                let r = ErrorReport { ok: false, error: e.code(), message: e.message(), exit: exit.to_u64() }
-                std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
-            } else { std.sys.Stdio.eprintln("bsap: ${e.message()}") }
-            exit
-        },
+        .Err(e) => report_error(raw, e)?,
     }
 }

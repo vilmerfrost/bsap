@@ -75,19 +75,31 @@ priv fn lock_pool(pool: str, name: str) -> std.sys.Fs.Lock needs { std.sys.Fs, s
 
 priv struct Spare { path: str, base: str, folder: str, note: Note }
 
+priv fn read_spares(repo: Repo, pool: str, base: str, mut out: Vec<Spare>) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list("$pool/$base") ?? [] {
+        if !(entry.kind is .Dir) { continue }
+        let path = "$pool/$base/${entry.name}"
+        let .Some(folder) = git_folder(repo.common, path) else { continue }
+        if lock_reason(folder) != SPARE_REASON { continue }
+        let .Some(note) = read_note(folder) else { continue }
+        if note.base == base { out.push(Spare { path, base: base.clone(), folder, note }) }
+    }
+}
+
+/// Claims and warming only need the current commit.
+priv fn spares_for(repo: Repo, pool: str, base: str) -> Vec<Spare> needs { std.sys.Fs } {
+    let out: Vec<Spare> = []
+    read_spares(repo, pool, base, mut out)
+    out.sort_by { a, b => a.note.created_ms.cmp(b.note.created_ms) }
+    out
+}
+
 /// Every finished spare of this repository, oldest first.
 priv fn spares(repo: Repo, pool: str) -> Vec<Spare> needs { std.sys.Fs } {
     let out: Vec<Spare> = []
     for group in std.sys.Fs.list(pool) ?? [] {
         if !(group.kind is .Dir) || group.name.starts_with(".") || group.name == "journal" { continue }
-        for entry in std.sys.Fs.list("$pool/${group.name}") ?? [] {
-            let path = "$pool/${group.name}/${entry.name}"
-            if !(entry.kind is .Dir) { continue }
-            let .Some(folder) = git_folder(repo.common, path) else { continue }
-            if lock_reason(folder) != SPARE_REASON { continue }
-            let .Some(note) = read_note(folder) else { continue }
-            if note.base == group.name { out.push(Spare { path, base: group.name.clone(), folder, note }) }
-        }
+        read_spares(repo, pool, group.name, mut out)
     }
     out.sort_by { a, b => a.note.created_ms.cmp(b.note.created_ms) }
     out
@@ -118,8 +130,8 @@ pub fn warm(g: Git, repo: Repo, ask: WarmAsk) -> WarmReport
     let turn = lock_pool(pool, "warm")?
     defer std.sys.Fs.Lock.release(move turn)
     let have: u64 = 0
-    for spare in spares(repo, pool) {
-        if spare.base == repo.head && spare.note.includes == ask.includes && spare.note.allow == ask.allow { have += 1 }
+    for spare in spares_for(repo, pool, repo.head) {
+        if spare.note.includes == ask.includes && spare.note.allow == ask.allow { have += 1 }
     }
     make_dirs("$pool/${repo.head}")?
     let made: Vec<CreateReport> = []
@@ -131,7 +143,7 @@ pub fn warm(g: Git, repo: Repo, ask: WarmAsk) -> WarmReport
         })?)
     }
     WarmReport {
-        ok: true, base: repo.head.clone(), created: made.len(), ready: ready_count(spares(repo, pool), repo.head),
+        ok: true, base: repo.head.clone(), created: made.len(), ready: spares_for(repo, pool, repo.head).len(),
         elapsed_ms: ms_since(start), spares: made, pool_dir: pool,
     }
 }
@@ -144,12 +156,27 @@ priv fn take(spare: Spare, setup: Setup, leaf: str) -> str needs { std.sys.Fs } 
     tree
 }
 
-/// Fails for an `--allow` that this spare cannot give: neither a file of the commit nor one that it holds already.
-priv fn check_spare(g: Git, repo: Repo, spare: Spare, allow: Vec<str>) needs { std.sys.Process } fails { BsapError } {
-    for path in allow {
-        if spare.note.allow.contains(path) || tracked_at(g, repo, repo.head, path)? { continue }
-        fail .Usage { why: "`$path` is not in the commit; warm the pool with --include and --allow for it" }
+priv fn covers(have: Vec<str>, requested: Vec<str>) -> bool {
+    for path in requested { if !have.contains(path) { return false } }
+    true
+}
+
+// Test all requested paths against the same spare. A tracked exception can
+// always be restored from Git after the claim lock has been released.
+priv fn select_spare(left: Vec<Spare>, includes: Vec<str>, required: Vec<str>) -> Option<u64> fails { BsapError } {
+    let matched = false
+    for i in 0..left.len() {
+        if !covers(left[i].note.includes, includes) { continue }
+        matched = true
+        if covers(left[i].note.allow, required) { return .Some(i) }
     }
+    if matched { fail .Usage { why: "no matching spare allows all untracked files (${std.text.join(required, ", ")}); warm with --include and --allow" } }
+    .None
+}
+
+priv fn empty_pool(repo: Repo, pool: str) -> BsapError needs { std.sys.Fs } {
+    let all = spares(repo, pool)
+    .PoolEmpty { base: repo.head.clone(), pool_dir: pool.clone(), other_base: all.len() - ready_count(all, repo.head) }
 }
 
 /// Lets git write the allowed files that the spare was made without.
@@ -166,17 +193,21 @@ priv fn bring_back(g: Git, tree: str, allow: Vec<str>) needs { std.sys.Fs, std.s
 priv fn move_out(g: Git, repo: Repo, pool: str, setup: Setup, to: str, ask: ClaimAsk) -> ClaimReport
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BsapError }
 {
+    let required: Vec<str> = []
+    for path in ask.allow { if !tracked_at(g, repo, repo.head, path)? { required.push(path.clone()) } }
     let turn = lock_pool(pool, "claim")?
     let taken = try {
-        let left: Vec<Spare> = []
-        for spare in move spares(repo, pool) { if spare.base == repo.head { left.push(move spare) } }
-        if left.is_empty() { fail BsapError.PoolEmpty { base: repo.head.clone() } }
-        check_spare(g, repo, left[0], ask.allow)?
-        let tree = take(left[0], setup, std.path.file_name(to) ?? "tree")?
-        (tree, left[0].folder.clone(), left[0].note.clone(), left.len() - 1)
+        let left = spares_for(repo, pool, repo.head)
+        if select_spare(left, ask.includes, required)? is .Some(i) {
+            let tree = take(left[i], setup, std.path.file_name(to) ?? "tree")?
+            Option.Some((tree, left[i].folder.clone(), left[i].note.clone(), left.len() - 1))
+        } else {
+            let empty: Option<(str, str, Note, u64)> = .None
+            empty
+        }
     }
     std.sys.Fs.Lock.release(move turn)
-    let (tree, folder, was, spares_left) = taken?
+    let .Some((tree, folder, was, spares_left)) = taken? else { fail empty_pool(repo, pool) }
     g.step("claimed")
     bring_back(g, tree, ask.allow)?
     let allow = was.allow.clone()
@@ -196,6 +227,7 @@ pub struct ClaimAsk {
     /// Empty for a detached HEAD.
     pub branch: str = "",
     pub pool_dir: str = "",
+    pub includes: Vec<str> = [],
     /// Files that the spare gets although their name is fenced.
     pub allow: Vec<str> = [],
 }
@@ -209,7 +241,7 @@ priv fn hand_over(g: Git, repo: Repo, pool: str, ask: ClaimAsk, to: str) -> Clai
     let fd = setup.start()?
     defer std.sys.Fs.close_quiet(move fd)
     let moved = try move_out(g, repo, pool, setup, to, ask)
-    let ended = try setup.settle(common, mut Swept { setups_removed: 0, worktrees_finished: 0 })
+    let ended = try setup.settle(if moved is .Ok(_) { .None } else { common }, mut Swept { setups_removed: 0, worktrees_finished: 0 })
     let report = moved?
     ended?
     report
@@ -237,9 +269,9 @@ pub fn claim(g: Git, ask: ClaimAsk) -> ClaimReport
     let to = fresh_path(ask.dest)?
     let pool = pool_folder(repo, ask.pool_dir)?
     for path in ask.allow { check_plain("--allow", path)? }
+    for path in ask.includes { check_plain("--include", path)? }
     // Before a spare is spent on a place or a branch that cannot be used.
     if !one_volume(pool, std.path.parent(to) ?? "/") { fail .BadDest { why: "`${ask.dest}` is on another volume than the pool; see --pool-dir" } }
-    if ready_count(spares(repo, pool), repo.head) == 0 { fail .PoolEmpty { base: repo.head.clone() } }
     let report = if ask.branch.is_empty() { hand_over(g, repo, pool, ask, to)? } else { hand_over_on_branch(g, repo, pool, ask, to)? }
     let us = (std.perf.now_ns() - start) / 1000
     report.elapsed_us = us
@@ -268,31 +300,43 @@ pub fn gc(repo: Repo, pool_dir: str, max_age_hours: u64) -> GcReport
     let pool = pool_folder(repo, pool_dir)?
     let common: Option<str> = .Some(repo.common.clone())
     let limit = max_age_hours.saturating_mul(3_600_000)
-    let expired: u64 = 0
     let now = wall_ms()
+    // One journal entry protects the whole batch. A crash can still recover
+    // every registration by its setup reason, even halfway through deletion.
+    let setup = Setup.plan(common, pool)?
+    let fd = setup.start()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let folders: Vec<str> = []
+    let remaining: u64 = 0
+    let inventory = spares(repo, pool)
     let turn = lock_pool(pool, "claim")?
     let done = try {
-        for spare in spares(repo, pool) {
-            if now.saturating_sub(spare.note.created_ms) < limit { continue }
-            let setup = Setup.plan(common, pool)?
-            let fd = setup.start()?
-            defer std.sys.Fs.close_quiet(move fd)
-            let moved = try take(spare, setup, "tree")
-            // Nothing is published from here, so settling removes the worktree and its git folder.
-            setup.settle(common, mut Swept { setups_removed: 0, worktrees_finished: 0 })?
-            let _ = moved?
-            expired += 1
+        for spare in inventory {
+            // A claim may have won since the snapshot. Never touch its folder.
+            if !present(spare.path) || lock_reason(spare.folder) != SPARE_REASON { continue }
+            if now.saturating_sub(spare.note.created_ms) < limit { remaining += 1; continue }
+            let _ = take(spare, setup, "tree-${folders.len()}")?
+            folders.push(spare.folder.clone())
         }
         for group in std.sys.Fs.list(pool) ?? [] {
-            let empty = group.kind is .Dir && group.name.len() >= 40 && (std.sys.Fs.list("$pool/${group.name}") ?? []).is_empty()
-            // A warm run may fill it at this moment; then the folder is no longer empty and stays.
-            if empty { let _gone = (try std.sys.Fs.remove("$pool/${group.name}")) is .Ok(_) }
+            if group.kind is .Dir && group.name.len() >= 40 && (std.sys.Fs.list("$pool/${group.name}") ?? []).is_empty() {
+                try { std.sys.Fs.remove("$pool/${group.name}")? } catch {
+                    std.sys.IoError { path, kind } => {
+                        if !(kind is .NotEmpty) && !(kind is .NotFound) { fail BsapError.Io { step: "prune", path, why: std.sys.IoKind.message(kind) } }
+                    },
+                }
+            }
         }
     }
     std.sys.Fs.Lock.release(move turn)
-    done?
+    if done is .Err(_) {
+        setup.settle(common, mut Swept { setups_removed: 0, worktrees_finished: 0 })?
+        done?
+    }
+    for folder in folders { wipe(folder)? }
+    setup.settle(.None, mut Swept { setups_removed: 0, worktrees_finished: 0 })?
     GcReport {
         ok: true, setups_removed: swept.setups_removed, worktrees_finished: swept.worktrees_finished,
-        spares_expired: expired, spares_left: spares(repo, pool).len(), elapsed_ms: ms_since(start),
+        spares_expired: folders.len(), spares_left: remaining, elapsed_ms: ms_since(start),
     }
 }

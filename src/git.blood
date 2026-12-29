@@ -130,6 +130,21 @@ pub fn Repo.open(g: Git, path: str) -> Repo needs { std.sys.Process, std.sys.Fs 
     catch { std.sys.IoError { path: at, kind } => fail io_failure("resolve", at, kind) }
 }
 
+/// Listing can start at a bare repository. Keep create and pool commands
+/// restricted to a worktree with a usable index.
+priv fn list_repo(g: Git, path: str) -> Repo needs { std.sys.Process, std.sys.Fs } fails { BsapError } {
+    let opened = try Repo.open(g, path)
+    if opened is .Err(.NotARepo { .. }) {
+        let bare = g.run(path, ["rev-parse", "--is-bare-repository", "--absolute-git-dir"]) ?? ""
+        let parts = bare.lines()
+        if parts.len() == 2 && parts[0] == "true" {
+            let common = std.sys.Fs.resolve(parts[1]) ?? parts[1].clone()
+            return Repo { top: common.clone(), common, head: "" }
+        }
+    }
+    opened?
+}
+
 /// The commit a name stands for.
 pub fn Repo.commit(r: Repo, g: Git, name: str) -> str needs { std.sys.Process } fails { BsapError } {
     if name.is_empty() || name.starts_with("-") { fail .BadRef { name: name.clone() } }
@@ -139,14 +154,14 @@ pub fn Repo.commit(r: Repo, g: Git, name: str) -> str needs { std.sys.Process } 
 
 pub struct Tracked { pub mode: str, pub oid: str, pub path: str }
 
-/// The entries of the index in `dir`, without unmerged ones.
+/// The entries of the index in `dir`, without unmerged or skip-worktree entries.
 pub fn index_entries(g: Git, dir: str) -> Vec<Tracked> needs { std.sys.Process } fails { BsapError } {
     let out: Vec<Tracked> = []
-    for line in nul_parts(g.run(dir, ["ls-files", "-s", "-z"])?) {
+    for line in nul_parts(g.run(dir, ["ls-files", "-t", "-s", "-z"])?) {
         let tab = line.find("\t") ?? 0
         let head = line[0..tab].clone().split(" ")
-        if tab == 0 || head.len() != 3 { fail .Git { step: "ls-files", detail: "unexpected output" } }
-        if head[2] == "0" { out.push(Tracked { mode: head[0].clone(), oid: head[1].clone(), path: line[tab + 1..line.len()].clone() }) }
+        if tab == 0 || head.len() != 4 { fail .Git { step: "ls-files", detail: "unexpected output" } }
+        if head[0] != "S" && head[3] == "0" { out.push(Tracked { mode: head[1].clone(), oid: head[2].clone(), path: line[tab + 1..line.len()].clone() }) }
     }
     out
 }
@@ -182,6 +197,7 @@ pub fn worktree_rows(g: Git, dir: str) -> Vec<WorktreeRow> needs { std.sys.Proce
         if part.starts_with("HEAD ") { rows[last].head = part[5..part.len()].clone() }
         if part.starts_with("branch refs/heads/") { rows[last].branch = part[18..part.len()].clone() }
         if part == "locked" || part.starts_with("locked ") { rows[last].locked = true }
+        if part == "locked $SPARE_REASON" { rows[last].kind = "spare"; rows[last].managed = true }
         if part == "prunable" || part.starts_with("prunable ") { rows[last].missing = true; rows[last].stale = true }
     }
     rows

@@ -1,21 +1,30 @@
-# CLAUDE.md: `bsap` v2.5.2
+# CLAUDE.md: `bsap` v2.5.3
 
 Build with Blood 0.0.26. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
-On APFS, `clone` scans the source and checks the staged directory clone before publishing. Only `--trust-cache` skips scanning ordinary names. Check links even then. `--skip GLOB` and Linux use the filtered per-file path. Only `create` reads `.bsapallow`. Git supplies matching tracked rule files from the commit. Keep these exceptions out of includes and the pool.
+On APFS, `clone` scans the source and checks the staged directory clone before publishing. Only `--trust-cache` skips scanning ordinary names. Check links even then. `--skip GLOB` and Linux use the filtered per-file path. New APFS include directories use checked directory clones. Fall back for links or fenced names.
+Pin parent directories for batches of siblings. Check aliases under fenced and skipped folders when hard links are queued.
+Keep relative Git pointers only inside the copy. Count only sparse files left after reapply. Preserve read-only directories and support forced removal.
+Show up to three secret and link paths per category in text. Keep successful setup cleanup local. GC releases the claim lock before deleting trees.
+Only `create` reads `.bsapallow`. Git supplies matching tracked rule files from the commit. Keep these exceptions out of includes and the pool.
 
 `bsap list [repo]` defaults to the current checkout. Try `bsap list --filter login --branch fix --limit 10 --json`.
 `--filter` searches the path, branch or primary checkout name. `--branch` searches only branch names.
 Both match case-insensitive substrings. Branch globs such as `'topic/*'` keep Git's pattern rules.
-Both filters apply before the positive limit, in Git order. JSON reports `total` matches and `shown` rows, with `count` retained as an alias for `shown`.
-Unknown, incomplete or repeated list options exit 2.
+Use `--stale`, `--merged` and `--kind main|worktree|spare` together or separately. All filters apply before the positive limit in Git order.
+JSON includes the primary `repo` path and `head` commit even for an empty selection. It reports `total` matches and `shown` rows, with `count` as an alias for `shown`.
+Unknown, incomplete or repeated list options exit 2. Use `bsap list --help` or `bsap pool claim --help` for command syntax.
+Usage errors give a one-line help hint on stderr. JSON errors stay on stdout. A `branch_taken` error includes `branch`, `reason` and `hint`.
+A `pool_empty` error includes `base`, `pool_dir`, `other_base` and `hint`. A claim selects the oldest HEAD spare with every requested
+`--include PATH` and every untracked `--allow PATH`. Missing includes exit 3. Unavailable untracked allowances exit 2.
 
-Git-prunable or missing worktrees are marked stale. A merged branch has a tip reachable from the primary worktree HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.
+Git-prunable or missing worktrees are marked stale. A missing locked spare keeps its kind and managed status.
+A merged linked branch has a tip reachable from the primary HEAD, including a bare repository's HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.
 
 1. **Rule #1:** run `blood guide`, `blood guide std`, `blood guide packages`, `blood guide list` and `blood show <symbol>` before you write
    Blood code. Never guess Rust or Zig syntax.
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, `provide { std.sys.Host }` in `main.blood` and tests only, functions of 450 lines or less.
-3. Gate: `blood check && blood lint && blood test`, a release build, `./bsap torture-check --all` (`18/18`), then
+3. Gate: `blood check && blood lint && blood test`, a release build, `./bsap torture-check --all` (`22/22`), then
    `bsynth scan --repo . --json`. No findings.
 4. `bcow`, `bsafe` and `btelemetry` are `.Git` dependencies at fixed commits. After a change of `rev` run `blood pkg lock` and update README.md.
 5. [README.md](README.md) changes with the behavior, in the same commit.

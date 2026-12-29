@@ -76,6 +76,7 @@ priv fn inspect_directory(dir: std.os.DirFd, root: str, prefix: str, rules: Copy
                 }
             },
             10 => {
+                if rules.into_worktree { return false }
                 let .Ok(target) = try std.sys.Fs.read_link("$root/$rel") else { return false }
                 if target.starts_with("/") || !(judge_link(root, rel, target, rules) is .Keep) { return false }
                 count.links_created += 1
@@ -87,7 +88,7 @@ priv fn inspect_directory(dir: std.os.DirFd, root: str, prefix: str, rules: Copy
     true
 }
 
-priv fn try_directory(from: str, stage: str, rules: CopyRules, trusted: bool) -> Option<CopyCount>
+priv fn try_directory(from: str, stage: str, leaf: str, rules: CopyRules, trusted: bool, mut created: bool) -> Option<CopyCount>
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs } fails { std.os.Errno }
 {
     let source = open_folder(from)?
@@ -96,24 +97,29 @@ priv fn try_directory(from: str, stage: str, rules: CopyRules, trusted: bool) ->
     defer std.os.DirFd.close_quiet(move parent)
     if !trusted && !inspect_directory(source, from, "", rules, false, false, mut CopyCount {})? { return .None }
     if std.os.target() is .MacOs {
-        let _ = bcow.CowSys.clone_at(source.raw_fd(), parent.raw_fd(), c"tree")?
+        provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(leaf) catch { _ => fail std.os.Errno { code: std.os.EINVAL } }
+            let _ = bcow.CowSys.clone_at(source.raw_fd(), parent.raw_fd(), name)?
+        }
+        created = true
     } else { return .None }
     // A concurrent writer could have added a fenced name after the first pass.
-    let result = parent.open_dir_at_nofollow("tree")?
+    let result = parent.open_dir_at_nofollow(leaf)?
     defer std.os.DirFd.close_quiet(move result)
     let count = CopyCount { directory_clone: true, bytes_measured: !trusted }
-    if !inspect_directory(result, "$stage/tree", "", rules, trusted, true, mut count)? { return .None }
+    if !inspect_directory(result, "$stage/$leaf", "", rules, trusted, true, mut count)? { return .None }
     .Some(count)
 }
 
 /// Leave filtering and unsupported directory operations to the existing bcow path.
-priv fn directory_copy(from: str, stage: str, rules: CopyRules, trusted: bool) -> Option<CopyCount>
+priv fn directory_copy(from: str, stage: str, leaf: str, rules: CopyRules, trusted: bool) -> Option<CopyCount>
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs } fails { BsapError }
 {
     if !(std.os.target() is .MacOs) || !rules.skip.is_empty() || !one_volume(from, stage) { return .None }
     // A volume may support regular-file clones only. Failure of the tree
     // operation never grants permission to fall back to copying bytes.
-    let copied = try_directory(from, stage, rules, trusted) ?? .None
-    if copied is .None && present("$stage/tree") { wipe("$stage/tree")? }
+    let created = false
+    let copied = try_directory(from, stage, leaf, rules, trusted, mut created) ?? .None
+    if copied is .None && created { wipe("$stage/$leaf")? }
     copied
 }

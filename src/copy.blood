@@ -1,7 +1,6 @@
 namespace bsap
 
-// The filtered copy. Every name goes through `bsafe` before `bcow` sees it, and `bcow` opens each folder of a
-// path without following links. A folder that is swapped for a link in between makes the copy fail.
+// Filter names before cloning. Pin both parent directories without following links, then inspect the open file.
 
 /// How many refused paths a report lists by name. The counts are always complete.
 const LISTED: u64 = 50
@@ -170,43 +169,143 @@ pub enum Outcome {
     Stopped { error: BsapError },
 }
 
-const TILE: u64 = 32
+// Both roots are private or pinned. O_EXCL protects files Git already wrote.
+// Only unsupported clone operations may take the explicit byte-copy fallback.
+priv fn clone_leaf(src: std.os.Fd, to: std.os.DirFd, leaf: str, mode: u32, fallback: bool, mut buffer: std.bytes.Bytes) -> bool
+    needs { std.os.Libc, bcow.CowSys } fails { std.os.Errno }
+{
+    if std.os.target() is .MacOs {
+        let result = try {
+            provide { std.mem.Arena } {
+                let name = std.ffi.CStr.from_str(leaf) catch { _ => fail std.os.Errno { code: std.os.EINVAL } }
+                let _ = bcow.CowSys.clone_at(src.borrow().raw_fd(), to.raw_fd(), name)?
+            }
+        }
+        match result {
+            .Ok(_) => return true,
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOTSUP && code != std.os.EXDEV && code != std.os.ENOSYS { fail std.os.Errno { code } }
+                if !fallback { fail std.os.Errno { code: std.os.ENOTSUP } }
+            },
+        }
+    }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let dst = to.open_at_bytes(leaf, flags, 384u32)?
+    errdefer { let _ = try to.unlink_at(leaf, 0) }
+    defer std.os.close(move dst)?
+    let native = false
+    if std.os.target() is .Linux {
+        match try bcow.CowSys.reflink(src.borrow().raw_fd(), dst.borrow().raw_fd()) {
+            .Ok(_) => native = true,
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.ENOTSUP && code != std.os.EXDEV && code != std.os.ENOSYS && code != std.os.EINVAL && code != std.os.ENOTTY {
+                    fail std.os.Errno { code }
+                }
+            },
+        }
+    }
+    if !native {
+        if !fallback { fail std.os.Errno { code: std.os.ENOTSUP } }
+        if buffer.is_empty() { buffer = std.bytes.Bytes.zeroed(65536) }
+        loop {
+            let got = src.read(mut buffer.slice_mut(0, buffer.len()))?
+            if got == 0 { break }
+            std.os.write_all(dst, buffer.view_range(0, got))?
+        }
+    }
+    std.os.fchmod(dst.borrow().raw_fd(), mode & 511)?
+    native
+}
 
-priv fn clone_checked(fence: bsafe.fence.FencePolicy, root: str, rel: str, dest: str, allow_fallback: bool) -> Outcome needs { std.os.Libc, bcow.CowSys, std.sys.Fs } {
+priv fn clone_checked(fence: bsafe.fence.FencePolicy, from: std.os.DirFd, to: std.os.DirFd, file: Pending, leaf: str,
+    fallback: bool, mut buffer: std.bytes.Bytes) -> Outcome needs { std.os.Libc, bcow.CowSys }
+{
+    if bsafe.fence.check_path(fence, file.rel) is .Deny { .. } { return .Secret }
     try {
-        let at = bsafe.pinned.resolve_safe(fence, root, rel)?
-        // With no link on the way the path leads to itself.
-        if at.rel != rel || !(at.stat.kind is .File) { return .Moved { why: "it changed during the copy" } }
-        let mode = bcow.clone_file("$root/$rel", "$dest/$rel", allow_fallback)?
-        Outcome.Done { native: mode is .NativeCow, size: at.stat.len }
+        let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+        let src = from.open_at_bytes(leaf, flags, 0u32)?
+        defer std.os.close_quiet(move src)
+        let meta = std.sys.stat_meta(src.fstat()?)
+        if !(meta.kind is .File) || (file.id is .Some(_) && meta.file_id() != file.id) {
+            return .Moved { why: "it changed during the copy" }
+        }
+        let native = clone_leaf(src, to, leaf, meta.mode.to_u32(), fallback, mut buffer)?
+        Outcome.Done { native, size: meta.len }
     } catch {
-        bsafe.pinned.PinnedError.Fenced { .. } => .Secret,
-        bcow.CowError.AlreadyExists => .Taken,
-        bcow.CowError.NotFound | bcow.CowError.Symlink | bcow.CowError.InvalidPath => .Moved { why: "it changed during the copy" },
-        bcow.CowError.Unsupported => .Stopped { error: cow_failure(.Unsupported, rel) },
-        bcow.CowError.Io { code } => .Stopped { error: cow_failure(bcow.CowError.Io { code }, rel) },
-        e => .Moved { why: e.message() },
+        std.os.Errno { code } => {
+            if code == std.os.EEXIST { return .Taken }
+            if code == std.os.ENOENT || code == std.os.ELOOP || code == std.os.ENOTDIR {
+                return .Moved { why: "it changed during the copy" }
+            }
+            if code == std.os.ENOTSUP { return .Stopped { error: cow_failure(.Unsupported, file.rel) } }
+            .Stopped { error: cow_failure(.Io { code }, file.rel) }
+        },
     }
 }
 
-/// Clones regular files on all cores. Each one passes the fence and is resolved right before its clone. The
-/// folders in `dest` have to be there. Answers come in the order of `rels`.
-pub fn clone_many(fence: bsafe.fence.FencePolicy, root: str, rels: Vec<str>, dest: str, allow_fallback: bool) -> Vec<Outcome>
-    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.tasks.Tasks }
+priv struct Batch { folder: str, first: u64, end: u64 }
+
+priv fn clone_batch(fence: bsafe.fence.FencePolicy, root: str, files: Vec<Pending>, dest: str, fallback: bool, batch: Batch)
+    -> Vec<TrackedClone> needs { std.os.Libc, bcow.CowSys, std.sys.Fs }
 {
-    std.tasks.par_map_dynamic(rels, TILE, { rel => clone_checked(fence, root, rel, dest, allow_fallback) })
+    let out: Vec<TrackedClone> = []
+    let opened = try {
+        let from = open_folder("$root/${batch.folder}")?
+        defer std.os.DirFd.close_quiet(move from)
+        let to = open_folder("$dest/${batch.folder}")?
+        defer std.os.DirFd.close_quiet(move to)
+        let buffer = std.bytes.Bytes.new()
+        for i in batch.first..batch.end {
+            let file = files[i]
+            let leaf = std.path.file_name(file.rel) ?? ""
+            let outcome = clone_checked(fence, from, to, file, leaf, fallback, mut buffer)
+            let seed: Option<Seed> = .None
+            if !file.oid.is_empty() && outcome is .Done { .. } {
+                if (try to.open_at_bytes(leaf, std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32)) is .Ok(fd) {
+                    defer std.os.close_quiet(move fd)
+                    seed = seed_open(fd, file.oid, mut buffer)
+                }
+            }
+            out.push(TrackedClone { outcome, seed })
+        }
+    }
+    if opened is .Err(_) {
+        for _ in batch.first..batch.end { out.push(TrackedClone { outcome: .Moved { why: "cannot pin the parent folder" }, seed: .None }) }
+    }
+    out
 }
 
-/// A `.git` file with an absolute path belongs to one worktree; a second one would share its index.
+/// Consecutive siblings share both directory descriptors. Split very large directories
+/// to keep cores busy. Flatten results in index order for Git's stat cache.
+priv fn clone_many(fence: bsafe.fence.FencePolicy, root: str, files: Vec<Pending>, dest: str, fallback: bool) -> Vec<TrackedClone>
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.tasks.Tasks }
+{
+    let batches: Vec<Batch> = []
+    for i in 0..files.len() {
+        let folder = std.path.parent(files[i].rel) ?? ""
+        if batches.is_empty() || batches[batches.len() - 1].folder != folder || i - batches[batches.len() - 1].first >= 256 {
+            batches.push(Batch { folder, first: i, end: i + 1 })
+        } else { batches[batches.len() - 1].end = i + 1 }
+    }
+    let groups = std.tasks.par_map_dynamic(batches, 1, { batch => clone_batch(fence, root, files, dest, fallback, batch) })
+    let out = Vec.with_capacity<TrackedClone>(files.len())
+    for batch in move groups { for item in move batch { out.push(move item) } }
+    out
+}
+
+/// Keep only relative Git pointers that stay inside the copied tree.
 priv fn foreign_pointer(root: str, rel: str) -> bool needs { std.sys.Fs } {
     let file = try bsafe.pinned.read_file_safe(policy([]), root, rel, 8192)
     match file {
-        .Ok(f) => std.sys.decode_utf8_lossy(f.bytes).starts_with("gitdir: /"),
+        .Ok(f) => {
+            let text = std.sys.decode_utf8_lossy(f.bytes)
+            text.starts_with("gitdir: ") && link_place(rel, text[8..].trim()) is .None
+        },
         .Err(_) => true,
     }
 }
 
-priv struct Pending { rel: str, id: Option<std.sys.FileId> }
+priv struct Pending { rel: str, id: Option<std.sys.FileId>, oid: str = "" }
 
 priv struct Walk {
     folders: Vec<str>,
@@ -214,7 +313,30 @@ priv struct Walk {
     modes: Vec<(str, u32)>,
     /// Files wait until every secret has been seen: a hard link may be another name of one.
     files: Vec<Pending>,
-    secrets: Vec<Option<std.sys.FileId>>,
+    secrets: Set<std.sys.FileId>,
+    deferred: Vec<(str, bool)>,
+    has_links: bool = false,
+}
+
+// A pruned directory can hide another name of a queued hard link. Read metadata only,
+// with pinned parents. A link-free copy never opens these directories.
+priv fn collect_hidden(root: str, rules: CopyRules, mut walk: Walk) needs { std.os.Libc } fails { BsapError } {
+    while !walk.deferred.is_empty() {
+        let (rel, fenced) = walk.deferred.pop() ?? ("", false)
+        try {
+            let dir = open_folder("$root/$rel")?
+            defer std.os.DirFd.close_quiet(move dir)
+            for entry in dir.list_dir()? {
+                let path = "$rel/${entry.name}"
+                let seen = std.sys.stat_meta(dir.fstatat(entry.name, std.os.AT_SYMLINK_NOFOLLOW)?)
+                if seen.kind is .Dir {
+                    walk.deferred.push((path.clone(), fenced || rules.denied(path) is .Some(_)))
+                } else if seen.kind is .File && seen.nlink > 1 && (fenced || rules.denied(path) is .Some(_)) {
+                    if seen.file_id() is .Some(id) { let _ = walk.secrets.insert(id) }
+                }
+            }
+        } catch { std.os.Errno { code } => fail .Io { step: "check hard links in", path: rel, why: "system error $code" } }
+    }
 }
 
 priv fn visit(root: str, move rel: str, dest: str, rules: CopyRules, mut walk: Walk, mut count: CopyCount)
@@ -224,15 +346,12 @@ priv fn visit(root: str, move rel: str, dest: str, rules: CopyRules, mut walk: W
     let leaf: view str = rel[leaf_start..]
     if rules.into_worktree && leaf == ".git" { count.others_skipped += 1; return }
     let seen = try { std.sys.Fs.lstat("$root/$rel")? } catch { std.sys.IoError { path: _, kind } => fail io_failure("look at", rel, kind) }
-    if skipped(rules.skip, rel, leaf) {
-        // A skip pattern must not hide a fenced file's identity from the
-        // later check of its other names.
-        if seen.kind is .File && seen.nlink > 1 && rules.denied(rel) is .Some(_) { walk.secrets.push(seen.file_id()) }
-        return
-    }
-    if rules.denied(rel) is .Some(_) && !(seen.kind is .Dir && leads_to_allowed(rel, rules.allow)) {
-        count.secret(rel)
-        if seen.kind is .File { walk.secrets.push(seen.file_id()) }
+    let skip = skipped(rules.skip, rel, leaf)
+    let fenced = rules.denied(rel) is .Some(_)
+    if skip || (fenced && !(seen.kind is .Dir && leads_to_allowed(rel, rules.allow))) {
+        if !skip { count.secret(rel) }
+        if seen.kind is .Dir { walk.deferred.push((rel.clone(), fenced)) }
+        if fenced && seen.kind is .File && seen.nlink > 1 && seen.file_id() is .Some(id) { let _ = walk.secrets.insert(id) }
         return
     }
     if seen.kind is .Symlink { copy_link(root, rel, dest, rules, mut count)?; return }
@@ -248,7 +367,11 @@ priv fn visit(root: str, move rel: str, dest: str, rules: CopyRules, mut walk: W
         return
     }
     if leaf == ".git" && foreign_pointer(root, rel) { count.others_skipped += 1; return }
-    walk.files.push(Pending { id: if seen.nlink > 1 && !rules.allow.contains(rel) { seen.file_id() } else { .None }, rel: move rel })
+    if seen.nlink > 1 {
+        if !rules.allow.contains(rel) { walk.has_links = true }
+        else if denied(rel, []) is .Some(_) && seen.file_id() is .Some(id) { let _ = walk.secrets.insert(id) }
+    }
+    walk.files.push(Pending { id: seen.file_id(), rel: move rel })
 }
 
 priv fn set_mode(folder: str, mode: u32) needs { std.os.Libc } fails { BsapError } {
@@ -264,7 +387,7 @@ priv fn set_mode(folder: str, mode: u32) needs { std.os.Libc } fails { BsapError
 pub fn copy_fenced(root: str, start: str, dest: str, rules: CopyRules, mut count: CopyCount)
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.tasks.Tasks } fails { BsapError }
 {
-    let walk = Walk { folders: [], modes: [], files: [], secrets: [] }
+    let walk = Walk { folders: [], modes: [], files: [], secrets: Set.new<std.sys.FileId>(), deferred: [] }
     if start.is_empty() { walk.folders.push("") } else { visit(root, start.clone(), dest, rules, mut walk, mut count)? }
     while !walk.folders.is_empty() {
         let folder = walk.folders.pop() ?? ""
@@ -278,17 +401,21 @@ pub fn copy_fenced(root: str, start: str, dest: str, rules: CopyRules, mut count
         }
     }
     // Transfer the paths only after the walk has collected every fenced file ID.
-    let rels = Vec.with_capacity<str>(walk.files.len())
+    if walk.has_links { collect_hidden(root, rules, mut walk)? }
+    let files: Vec<Pending> = []
     for file in move walk.files {
-        if file.id is .Some(_) && walk.secrets.contains(file.id) { count.secret(file.rel) } else { rels.push(move file.rel) }
+        if file.id is .Some(id) && walk.secrets.contains(id) && !rules.allow.contains(file.rel) {
+            count.secret(file.rel)
+        } else { files.push(move file) }
     }
-    let done = clone_many(policy(rules.allow), root, rels, dest, rules.allow_fallback)
-    for i in 0..rels.len() {
-        match done[i] {
+    let done = clone_many(policy(rules.allow), root, files, dest, rules.allow_fallback)
+    for i in 0..files.len() {
+        let rel = files[i].rel.clone()
+        match done[i].outcome {
             .Done { native, size } => count.file(native, size),
-            .Secret => count.secret(rels[i]),
-            .Taken => if !rules.into_worktree { fail .DestExists { path: rels[i].clone() } },
-            .Moved { why } => fail .Io { step: "clone", path: rels[i].clone(), why: why.clone() },
+            .Secret => count.secret(rel),
+            .Taken => if !rules.into_worktree { fail .DestExists { path: rel } },
+            .Moved { why } => fail .Io { step: "clone", path: rel, why: why.clone() },
             .Stopped { error } => fail error.clone(),
         }
     }
@@ -341,7 +468,7 @@ priv fn fill_clone(g: Git, ask: CloneAsk, from: str, to: str, setup: Setup, mut 
     let tree = "${setup.dir}/tree"
     g.step("staging")
     let native = true
-    if directory_copy(from, setup.dir, rules, ask.trust_cache)? is .Some(measured) {
+    if directory_copy(from, setup.dir, "tree", rules, ask.trust_cache)? is .Some(measured) {
         count = measured.clone()
     } else {
         native = can_clone(from, setup.dir)

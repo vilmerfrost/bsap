@@ -1,0 +1,128 @@
+namespace bsap
+
+priv fn hard_alias(source: str, alias: str) needs { std.sys.Fs } fails { Flaw } {
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(alias))? }
+    catch { std.sys.IoError { .. } => fail Flaw { why: "cannot create hard link" } }
+}
+
+priv fn check_hidden_links(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let root = lab.root.clone()
+    let src = "$root/source"
+    for name in [".ssh", ".aws", ".gnupg", ".azure"] {
+        put("$src/$name/sub/plain", MARKER)?
+        hard_alias("$src/$name/sub/plain", "$src/innocent$name")?
+    }
+    put("$src/nested/sub/key.pem", MARKER)?
+    hard_alias("$src/nested/sub/key.pem", "$src/alias")?
+    put("$src/nested/ordinary", "safe")?
+    hard_alias("$src/nested/ordinary", "$src/ordinary")?
+    link("..", "$src/nested/cycle")?
+    put("$src/linked/.git", "gitdir: ../../origin/worktrees/linked\n")?
+    put("$src/local/.git", "gitdir: ../metadata/local\n")?
+    put("$src/absolute/.git", "gitdir: /outside\n")?
+    let c = read_json<CloneReport>(lab.bsap(["clone", src.clone(), "$root/copy", "--skip", "nested"], 0)?)?
+    need(c.secrets_skipped == 9 && c.others_skipped == 2, "wrong secret or pointer counts")?
+    need(files_below("$root/copy")? == ["local/.git", "ordinary"], "an alias leaked or an internal pointer was lost")?
+    no_marker("$root/copy")?
+    let _ = lab.bsap(["clone", src.clone(), "$root/checked"], 0)?
+    no_marker("$root/checked")?
+    let _ = lab.bsap(["clone", src, "$root/allowed", "--allow", ".ssh/sub/plain"], 0)?
+    need(present("$root/allowed/.ssh/sub/plain") && !present("$root/allowed/innocent.ssh"), "an exception spread to a hard link")?
+    "four protected folders, a skipped subtree, an ordinary hard link and three Git pointers"
+}
+
+priv fn check_sparse_include(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Flaw } {
+    let root = lab.root.clone()
+    let repo = "$root/source"
+    lab.repo(repo)?
+    for i in 0..20 {
+        put("$repo/keep/some/path/file$i", "in")?
+        put("$repo/drop/some/path/file$i", "outside")?
+    }
+    lab.commit(repo)?
+    let _ = lab.g(repo, ["sparse-checkout", "set", "--cone", "keep"])?
+    for i in 0..2 {
+        if i == 1 { for j in 0..20 { put("$repo/drop/some/path/file$j", "outside")? } }
+        let dest = "$root/work$i"
+        let r = read_json<CreateReport>(lab.bsap(["create", repo.clone(), dest.clone()], 0)?)?
+        need(r.sparse && r.bytes_logical == 40 && r.files_cloned_cow == 20, "sparse totals include absent files")?
+        need(!present("$dest/drop/some/path/file0") && files_below("$dest/keep")?.len() == 20, "wrong sparse contents")?
+        lab.is_clean(dest)?
+    }
+    let small = lab.sample("include", 2)?
+    let cache = "$small/tools/cache"
+    for i in 0..300 { put("$cache/pkg/file$i", "abc")? }
+    try { set_mode("$cache/pkg", 365)?; set_mode(cache, 365)? } catch { e => fail Flaw { why: e.message() } }
+    defer {
+        try { set_mode(cache, 448)?; set_mode("$cache/pkg", 448)? } catch { e => fail Flaw { why: e.message() } }
+    }
+    let work = "$root/readonly"
+    let r = read_json<CreateReport>(lab.bsap(["create", small, work.clone(), "--include", "tools/cache", "--branch", "keep-branch"], 0)?)?
+    need(r.files_cloned_cow == 302 && r.bytes_logical == 914, "wrong include totals")?
+    let mode = try { std.sys.Fs.lstat("$work/tools/cache/pkg")?.mode.to_u32() } catch { std.sys.IoError { .. } => fail Flaw { why: "missing include" } }
+    need((mode & 511) == 365, "include lost directory permissions")?
+    let _ = lab.bsap(["remove", work.clone()], 1)?
+    let removed = read_json<RemoveReport>(lab.bsap(["remove", work.clone(), "--force"], 0)?)?
+    need(!present(work) && removed.branch_kept == "keep-branch", "forced removal lost the branch or left the tree")?
+    "sparse source with and without extra files, 300 read-only include files and forced removal"
+}
+
+priv fn check_pool_selection(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let root = lab.root.clone()
+    let repo = lab.sample("pool", 2)?
+    put("$repo/deps/ok.key", "allowed")?
+    put("$repo/tools/build", "tool")?
+    let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "3"], 0)?
+    let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "2", "--include", "deps", "--include", "tools", "--allow", "deps/ok.key"], 0)?
+    let _ = lab.bsap(["pool", "claim", repo.clone(), "$root/bad", "--include", "deps", "--include", "absent"], 3)?
+    let a = read_json<ClaimReport>(lab.bsap(["pool", "claim", repo.clone(), "$root/a", "--allow", "deps/ok.key"], 0)?)?
+    need(a.spares_left == 4 && get("$root/a/deps/ok.key")? == "allowed", "claim did not search later spares")?
+    let b = read_json<ClaimReport>(lab.bsap(["pool", "claim", repo.clone(), "$root/b", "--include", "tools", "--include", "deps"], 0)?)?
+    need(b.spares_left == 3 && get("$root/b/tools/build")? == "tool", "claim ignored include selection")?
+    let _ = lab.bsap(["pool", "claim", repo.clone(), "$root/bad", "--allow", "deps/ok.key"], 2)?
+    let all = read_json<StatusReport>(lab.bsap(["pool", "status", repo.clone()], 0)?)?
+    need(all.ready == 3, "a refusal spent a spare")?
+    put("$repo/change", "new")?
+    let _ = lab.g(repo, ["add", "change"])?
+    let _ = lab.g(repo, ["commit", "-qm", "advance"])?
+    let empty = read_json<ErrorReport>(lab.bsap(["pool", "claim", repo.clone(), "$root/empty"], 3)?)?
+    need(empty.other_base == Option.Some(3) && empty.pool_dir == all.pool_dir && !empty.hint.is_empty(), "missing pool recovery data")?
+    let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "2"], 0)?
+    let gc = read_json<GcReport>(lab.bsap(["pool", "gc", repo.clone(), "--max-age-hours", "0"], 0)?)?
+    need(gc.spares_expired == 5 && gc.spares_left == 0 && names("${all.pool_dir}/journal")?.is_empty(), "batch gc leaked spares or locks")?
+    let rows = read_json<ListReport>(lab.bsap(["list", repo, "--kind", "spare"], 0)?)?
+    need(rows.total == 0 && present("$root/a") && present("$root/b"), "gc removed claimed trees or left registrations")?
+    "mixed spares, include and allow selection, two commits and five expirations"
+}
+
+priv fn check_agent_cli(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let root = lab.root.clone()
+    let repo = lab.sample("repo", 2)?
+    let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "1"], 0)?
+    let spares = read_json<StatusReport>(lab.bsap(["pool", "status", repo.clone()], 0)?)?
+    move_to(spares.spares[0].path, "$root/moved")?
+    let stale = read_json<ListReport>(lab.bsap(["list", repo.clone(), "--stale", "--kind", "spare", "--limit", "1"], 0)?)?
+    need(stale.total == 1 && stale.worktrees[0].managed && stale.worktrees[0].missing && stale.worktrees[0].locked, "missing spare misclassified")?
+    let bare = "$root/bare.git"
+    let _ = lab.g(repo, ["clone", "-q", "--bare", repo.clone(), bare.clone()])?
+    for name in ["one", "two"] { let _ = lab.g(bare, ["worktree", "add", "-b", name.clone(), "$root/$name"])? }
+    let rows = read_json<ListReport>(lab.bsap(["list", "$root/two", "--merged", "--kind", "worktree", "--limit", "1"], 0)?)?
+    need(rows.total == 2 && rows.shown == 1 && rows.worktrees[0].merged && rows.head == spares.head, "bare merge base or count lost")?
+    let empty = read_json<ListReport>(lab.bsap(["list", bare.clone(), "--filter", "no-match"], 0)?)?
+    need(empty.repo == bare && empty.head == rows.head && empty.total == 0, "empty list lost primary metadata")?
+    let taken = read_json<ErrorReport>(lab.bsap(["create", repo.clone(), "$root/busy", "--branch", "main"], 4)?)?
+    need(taken.branch == "main" && !taken.reason.is_empty() && !taken.hint.is_empty(), "branch recovery missing")?
+    let usage = lab.start(lab.command(["pool", "claim", "--bad", "--json"], ""))?
+    need(usage.status == (std.sys.Exit.Code { code: 2 }) && usage.err.lines().len() == 1 && usage.err.contains("pool claim"), "verbose usage")?
+    need(read_json<ErrorReport>(usage.out)?.error == "usage", "usage polluted stdout")?
+    let help = lab.start(lab.command(["pool", "claim", "--help"], ""))?
+    need(help.status == (std.sys.Exit.Code { code: 0 }) && help.out.contains("--include") && !help.out.contains("bsap list"), "unscoped help")?
+    put("$repo/cache/.env", MARKER)?
+    link("../../outside", "$repo/cache/escape")?
+    let copied = lab.start(lab.command(["clone", "$repo/cache", "$root/copy"], ""))?
+    let created = lab.start(lab.command(["create", repo, "$root/tree", "--include", "cache"], ""))?
+    for r in [copied, created] {
+        need(r.status == (std.sys.Exit.Code { code: 0 }) && r.out.contains("note:") && r.out.contains(".env") && r.out.contains("escape"), "missing sample paths")?
+    }
+    "stale spares, bare merged rows, recovery JSON, scoped help and text samples"
+}

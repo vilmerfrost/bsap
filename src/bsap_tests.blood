@@ -104,7 +104,7 @@ test "every error has its own code, and refusals differ from failures" {
     let all: Vec<BsapError> = [
         .Usage { why: "w" }, .NotARepo { why: "w" }, .BadRef { name: "n" }, .MissingPath { path: "p" }, .DestExists { path: "p" },
         .BadDest { why: "w" }, .Unsupported { why: "w" }, .Fenced { path: "p", reason: "r" }, .BranchTaken { branch: "b", why: "w" },
-        .PoolEmpty { base: "b" }, .Busy { what: "w" }, .Git { step: "s", detail: "d" }, .Io { step: "s", path: "p", why: "w" },
+        .PoolEmpty { base: "b", pool_dir: "pool", other_base: 0 }, .Busy { what: "w" }, .Git { step: "s", detail: "d" }, .Io { step: "s", path: "p", why: "w" },
     ]
     let codes = Set.new<str>()
     for e in all {
@@ -338,5 +338,123 @@ test "an index is filled in entry by entry, or not at all" {
         // git sees no difference and finds nothing to read again.
         assert g.run(top, ["diff-files", "--name-only"])?.is_empty()
         lab.is_clean(top)?
+    }
+}
+
+test "scoped help, bounded escaped path notes and structured recovery fields" {
+    for op in ["create", "clone", "remove", "list", "pool", "torture-check"] {
+        let help = scoped_help([op.clone(), "--help"])
+        assert help.contains("bsap $op ") && !help.contains("Exit status")
+    }
+    for op in ["warm", "claim", "gc", "status"] {
+        let help = scoped_help(["pool", op.clone(), "-h"])
+        assert help.contains("bsap pool $op ") && !help.contains("bsap clone")
+    }
+    let text: str = ""
+    path_note(mut text, "skipped secrets", ["a\nb", "two", "three", "four"])
+    assert text.contains("a\\nb") && text.contains("three") && !text.contains("four")
+    let empty = error_report(.PoolEmpty { pool_dir: "pool", base: "head", other_base: 0 })
+    assert std.json.encode(empty).contains("\"other_base\":0") && !empty.hint.is_empty()
+    let busy = error_report(.BranchTaken { branch: "topic", why: "taken" })
+    assert busy.branch == "topic" && busy.reason == "taken" && !busy.hint.is_empty()
+}
+
+test "all include and untracked allowance requirements must hold on one spare" {
+    let a = Note { base: "head", created_ms: 0, spare: true, includes: ["deps"], allow: ["a"] }
+    let b = Note { base: "head", created_ms: 1, spare: true, includes: ["deps", "tools"], allow: ["b"] }
+    let choices: Vec<Spare> = [
+        Spare { path: "a", base: "head", folder: "a", note: a },
+        Spare { path: "b", base: "head", folder: "b", note: b },
+    ]
+    assert select_spare(choices, [], [])? == Option.Some(0)
+    assert select_spare(choices, [], ["b"])? == Option.Some(1)
+    assert select_spare(choices, ["tools", "deps"], [])? == Option.Some(1)
+    assert select_spare(choices, ["unknown"], [])? is .None
+    assert (try select_spare(choices, ["deps"], ["a", "b"])) is .Err(.Usage { .. })
+}
+
+test "excluded directory identities are collected only for pending hard links" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-alias")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        put("$root/src/.ssh/nested/plain", MARKER)?
+        put("$root/src/skipped/key.pem", MARKER)?
+        hard_alias("$root/src/.ssh/nested/plain", "$root/src/first")?
+        hard_alias("$root/src/skipped/key.pem", "$root/src/last")?
+        put("$root/src/safe", "ok")?
+        put("$root/src/out/.git", "gitdir: ../../repo\n")?
+        put("$root/src/in/.git", "gitdir: ../repo\n")?
+        assert foreign_pointer("$root/src", "out/.git") && !foreign_pointer("$root/src", "in/.git")
+        let rules = CopyRules { skip: ["skipped"], allow_fallback: true }
+        let count = CopyCount {}
+        make_dirs("$root/dst")?
+        copy_fenced("$root/src", "", "$root/dst", rules, mut count)?
+        assert count.secrets_skipped == 3 && count.others_skipped == 1
+        assert files_below("$root/dst")? == ["in/.git", "safe"]
+    }
+}
+
+test "batched copies keep order, reject switched files and use checked include clones" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-batch")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        for i in 0..260 { put("$root/src/cache/file$i", "abc")? }
+        let checked = CopyRules { above: "cache", into_worktree: true }
+        let fast = directory_copy("$root/src/cache", root, "cache", checked, false)?
+        if std.os.target() is .MacOs {
+            assert fast is .Some(c) && c.directory_clone && c.files_cloned_cow == 260 && c.bytes_logical == 780
+        } else { assert fast is .None }
+        put("$root/src/cache/.env", MARKER)?
+        assert directory_copy("$root/src/cache", root, "blocked", checked, false)? is .None
+        assert !present("$root/blocked")
+        make_dirs("$root/dest/cache")?
+        let paths: Vec<str> = []
+        for i in 0..260 { paths.push("cache/file$i") }
+        paths.push("cache/.env")
+        let pending = [Pending { rel: path.clone(), id: .None } for path in paths]
+        let out = clone_many(policy([]), "$root/src", pending, "$root/dest", true)
+        assert out.len() == 261 && out[259].outcome is .Done { size: 3, .. } && out[260].outcome is .Secret
+        let id = std.sys.Fs.lstat("$root/src/cache/file1")?.file_id()
+        let wrong: Vec<Pending> = [Pending { rel: "cache/file2", id }]
+        assert clone_many(policy([]), "$root/src", wrong, "$root/dest", true)[0].outcome is .Moved { .. }
+    }
+}
+
+test "sparse index entries, read-only forced removal and batched journal recovery" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-sparse")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let lab = Lab.open(root)?
+        let g = lab.git.clone()
+        let top = lab.sample("source", 7)?
+        let _ = g.run(top, ["sparse-checkout", "set", "--cone", "src/part1"])?
+        assert index_entries(g, top)?.len() == 1
+        let repo = Repo.open(g, top)?
+        put("$top/deps/pkg/item", "x")?
+        set_mode("$top/deps/pkg", 365)?
+        defer set_mode("$top/deps/pkg", 448)?
+        let r = create(g, repo, CreateAsk { dest: "$root/work", includes: ["deps"], allow_fallback: true })?
+        assert r.sparse && r.bytes_logical == 8
+        assert (try remove(g, "$root/work", false)) is .Err(.Git { .. })
+        assert remove(g, "$root/work", true)?.branch_kept.is_empty() && !present("$root/work")
+        let warmup = warm(g, repo, WarmAsk { count: 2, allow_fallback: true })?
+        let pool = warmup.pool_dir.clone()
+        let inventory = spares_for(repo, pool, repo.head)
+        let setup = Setup.plan(.Some(repo.common.clone()), pool)?
+        let live = {
+            let fd = setup.start()?
+            defer std.sys.Fs.close_quiet(move fd)
+            let turn = lock_pool(pool, "claim")?
+            defer std.sys.Fs.Lock.release(move turn)
+            for i in 0..2 { let _ = take(inventory[i], setup, "tree-$i")? }
+            sweep(repo.common)?
+        }
+        assert live.setups_removed == 0
+        assert sweep(repo.common)?.setups_removed == 1
+        assert !present(setup.dir) && !present(setup.lock_path)
+        for spare in inventory { assert !present(spare.folder) }
     }
 }

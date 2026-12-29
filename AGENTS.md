@@ -1,16 +1,25 @@
-# AGENTS.md: `bsap` v2.5.2
+# AGENTS.md: `bsap` v2.5.3
 
 Build with Blood 0.0.26. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
-On APFS, `clone` scans the source and checks the staged directory clone before publishing. Only `--trust-cache` skips scanning ordinary names. Check links even then. `--skip GLOB` and Linux use the filtered per-file path. Only `create` reads `.bsapallow`. Git supplies matching tracked rule files from the commit. Keep these exceptions out of includes and the pool.
+On APFS, `clone` scans the source and checks the staged directory clone before publishing. Only `--trust-cache` skips scanning ordinary names. Check links even then. `--skip GLOB` and Linux use the filtered per-file path. New APFS include directories use checked directory clones. Fall back for links or fenced names.
+Pin parent directories for batches of siblings. Check aliases under fenced and skipped folders when hard links are queued.
+Keep relative Git pointers only inside the copy. Count only sparse files left after reapply. Preserve read-only directories and support forced removal.
+Show up to three secret and link paths per category in text. Keep successful setup cleanup local. GC releases the claim lock before deleting trees.
+Only `create` reads `.bsapallow`. Git supplies matching tracked rule files from the commit. Keep these exceptions out of includes and the pool.
 
 `bsap list [repo]` defaults to the current checkout. Try `bsap list --filter login --branch fix --limit 10 --json`.
 `--filter` searches the path, branch or primary checkout name. `--branch` searches only branch names.
 Both match case-insensitive substrings. Branch globs such as `'topic/*'` keep Git's pattern rules.
-Both filters apply before the positive limit, in Git order. JSON reports `total` matches and `shown` rows, with `count` retained as an alias for `shown`.
-Unknown, incomplete or repeated list options exit 2.
+Use `--stale`, `--merged` and `--kind main|worktree|spare` together or separately. All filters apply before the positive limit in Git order.
+JSON includes the primary `repo` path and `head` commit even for an empty selection. It reports `total` matches and `shown` rows, with `count` as an alias for `shown`.
+Unknown, incomplete or repeated list options exit 2. Use `bsap list --help` or `bsap pool claim --help` for command syntax.
+Usage errors give a one-line help hint on stderr. JSON errors stay on stdout. A `branch_taken` error includes `branch`, `reason` and `hint`.
+A `pool_empty` error includes `base`, `pool_dir`, `other_base` and `hint`. A claim selects the oldest HEAD spare with every requested
+`--include PATH` and every untracked `--allow PATH`. Missing includes exit 3. Unavailable untracked allowances exit 2.
 
-Git-prunable or missing worktrees are marked stale. A merged branch has a tip reachable from the primary worktree HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.
+Git-prunable or missing worktrees are marked stale. A missing locked spare keeps its kind and managed status.
+A merged linked branch has a tip reachable from the primary HEAD, including a bare repository's HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.
 
 ## Rule #1: run `blood guide` first
 
@@ -37,7 +46,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 - **0% Python.** Blood only: no other language, wrapper or test script.
 - Functions stay at 450 lines or less, with the smallest `needs` that works.
-- By default every source name passes `bsafe` before `bcow` opens it. The filtered path checks hard links before queuing files and resolves each path again before copying.
+- By default every source name passes `bsafe` before `bcow` opens it. The filtered path checks hard-link identities before copying and verifies each leaf on its open descriptor.
 - Keep `--trust-cache` opt-in. Never publish an escaping link. Report `bytes_measured: false` when a trusted directory clone skips file sizes.
 - Read `.bsapallow` as a pinned regular file. Only tracked regular files with secret-like config names qualify. Environment files, keys and credentials in protected folders still require exact CLI approval.
 - `policy` in `src/copy.blood` is the only place that makes a `FencePolicy`: `allow_env_examples` is on, and `--allow` becomes
@@ -57,7 +66,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ```sh
 blood check && blood lint && blood test
-blood build --release -o ./bsap && ./bsap torture-check --all   # 18/18
+blood build --release -o ./bsap && ./bsap torture-check --all   # 22/22
 bsynth scan --repo . --json                                    # 0 hazards
 ```
 

@@ -1,6 +1,6 @@
 namespace bsap
 
-// `bsap torture-check`: eighteen ways to break a worktree tool. A check that cannot run here fails; it never
+// `bsap torture-check`: twenty-two ways to break a worktree tool. A check that cannot run here fails; it never
 // counts as passed.
 
 /// Made up, and searched for in every copy that must not hold a secret.
@@ -12,7 +12,7 @@ pub struct CheckRow { pub number: u64, pub name: str, pub passed: bool, pub deta
 @derive(std.Json)
 pub struct TortureReport { pub ok: bool, pub passed: u64, pub total: u64, pub checks: Vec<CheckRow> }
 
-const NAMES: [str; 18] = [
+const NAMES: [str; 22] = [
     "native copy-on-write clones",
     "strict mode never fakes a clone",
     "edits stay on their side",
@@ -31,6 +31,10 @@ const NAMES: [str; 18] = [
     "directory clones and cache boundaries",
     "tracked config exceptions in .bsapallow",
     "list filters, limits and usage errors",
+    "hard links under pruned folders and relative Git pointers",
+    "sparse counts and read-only includes",
+    "mixed spare selection and batch cleanup",
+    "agent output and bare worktrees",
 ]
 
 priv fn check_native(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
@@ -533,7 +537,7 @@ priv fn check_list(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails 
     let empty = read_json<ListReport>(lab.bsap(["list", repo.clone(), "--branch", "desk-"], 0)?)?
     need(empty.total == 0 && empty.shown == 0 && empty.worktrees.is_empty(), "branch search matched a path")?
     let bad: Vec<Vec<str>> = [
-        ["--unknown"], ["--filter"], ["--branch"], ["--limit"], ["--filter="], ["--branch="],
+        ["--kind"], ["--kind=other"], ["--merged", "--merged"], ["--stale", "--stale"], ["--unknown"], ["--filter"], ["--branch"], ["--limit"], ["--filter="], ["--branch="],
         ["--limit", "0"], ["--limit", "-1"], ["--limit", "no"], ["--json"],
         ["--filter=a", "--filter", "b"], ["--branch=a", "--branch=b"], ["--limit=1", "--limit=2"],
     ]
@@ -567,6 +571,10 @@ priv fn run_check(lab: Lab, number: u64) -> str needs { std.sys.Fs, std.sys.Proc
         16 => check_directory_clone(lab)?,
         17 => check_repo_patterns(lab)?,
         18 => check_list(lab)?,
+        19 => check_hidden_links(lab)?,
+        20 => check_sparse_include(lab)?,
+        21 => check_pool_selection(lab)?,
+        22 => check_agent_cli(lab)?,
         _ => fail Flaw { why: "there is no check $number" },
     }
 }
@@ -576,9 +584,12 @@ pub fn torture_check(raw: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError }
 {
     let picked = try { let a = Args.parse(raw, ["--only"], ["--all", "--json"])?; a.expect(0, "torture-check [--all] [--only N]")?; a.number("--only", 0)? } catch {
-        e => { std.sys.Stdio.eprintln("bsap: ${e.message()}\nUsage: bsap torture-check [--all] [--only N] [--json]"); return 2 }
+        e => return report_error(if raw.contains("--json") { ["torture-check", "--json"] } else { ["torture-check"] }, e)?,
     }
-    if picked > NAMES.len() { std.sys.Stdio.eprintln("bsap: there are ${NAMES.len()} checks"); return 2 }
+    if picked > NAMES.len() {
+        let args: Vec<str> = if raw.contains("--json") { ["torture-check", "--json"] } else { ["torture-check"] }
+        return report_error(args, .Usage { why: "--only needs a check from 1 to ${NAMES.len()}" })?
+    }
     let json = raw.contains("--json")
     let rows: Vec<CheckRow> = []
     for i in 0..NAMES.len() {
