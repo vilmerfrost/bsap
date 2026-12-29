@@ -1,10 +1,16 @@
-# AGENTS.md: `bsap` v2.5.1
+# AGENTS.md: `bsap` v2.5.2
 
 Build with Blood 0.0.26. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
 On APFS, `clone` scans the source and checks the staged directory clone before publishing. Only `--trust-cache` skips scanning ordinary names. Check links even then. `--skip GLOB` and Linux use the filtered per-file path. Only `create` reads `.bsapallow`. Git supplies matching tracked rule files from the commit. Keep these exceptions out of includes and the pool.
 
-`bsap list` defaults to the current checkout. `bsap list --branch 'topic/*' --limit 10 --json` applies a Git branch pattern before the positive limit. `total` counts matching worktrees and `count` counts those shown. Git-prunable or missing worktrees are marked stale. A merged branch has a tip reachable from the primary worktree HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.
+`bsap list [repo]` defaults to the current checkout. Try `bsap list --filter login --branch fix --limit 10 --json`.
+`--filter` searches the path, branch or primary checkout name. `--branch` searches only branch names.
+Both match case-insensitive substrings. Branch globs such as `'topic/*'` keep Git's pattern rules.
+Both filters apply before the positive limit, in Git order. JSON reports `total` matches and `shown` rows, with `count` retained as an alias for `shown`.
+Unknown, incomplete or repeated list options exit 2.
+
+Git-prunable or missing worktrees are marked stale. A merged branch has a tip reachable from the primary worktree HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.
 
 ## Rule #1: run `blood guide` first
 
@@ -51,7 +57,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ```sh
 blood check && blood lint && blood test
-blood build --release -o ./bsap && ./bsap torture-check --all   # 17/17
+blood build --release -o ./bsap && ./bsap torture-check --all   # 18/18
 bsynth scan --repo . --json                                    # 0 hazards
 ```
 

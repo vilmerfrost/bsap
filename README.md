@@ -1,4 +1,4 @@
-# bsap v2.5.1
+# bsap v2.5.2
 
 ## Quick start for agents
 
@@ -8,7 +8,13 @@ Use `bsap pool status . --json` before claiming a spare. Exit 3 means the pool i
 
 Use plain `bsap clone` for a checked copy. Reserve `--trust-cache` for a dependency cache you have already checked for secrets.
 
-`bsap list` defaults to the current checkout. `bsap list --branch 'topic/*' --limit 10 --json` applies a Git branch pattern before the positive limit. `total` counts matching worktrees and `count` counts those shown. Git-prunable or missing worktrees are marked stale. A merged branch has a tip reachable from the primary worktree HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.
+`bsap list [repo]` defaults to the current checkout. Try `bsap list --filter login --branch fix --limit 10 --json`.
+`--filter` searches the path, branch or primary checkout name. `--branch` searches only branch names.
+Both match case-insensitive substrings. Branch globs such as `'topic/*'` keep Git's pattern rules.
+Both filters apply before the positive limit, in Git order. JSON reports `total` matches and `shown` rows, with `count` retained as an alias for `shown`.
+Unknown, incomplete or repeated list options exit 2.
+
+Git-prunable or missing worktrees are marked stale. A merged branch has a tip reachable from the primary worktree HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.
 
 > **Inspired by [rtzll/sap](https://github.com/rtzll/sap)** by Christian Rotzoll (MIT), which showed that APFS clones make
 > git worktrees nearly free. `bsap` is an independent program in the same spirit, written from scratch on
@@ -64,13 +70,13 @@ Every command takes `--json`. An unknown option is an error.
 |---|---|
 | `create <repo> <dest> [--branch NAME] [--from REF] [--include PATH]... [--allow PATH]...` | Makes a worktree |
 | `remove <worktree> [--force]` | Removes a linked worktree, keeps its branch. Git refuses one with changes unless `--force` |
-| `list [repo] [--branch PATTERN] [--limit N]` | Filter and count main, linked and spare worktrees |
+| `list [repo] [--filter TEXT] [--branch TEXT] [--limit N]` | Filter and count main, linked and spare worktrees |
 | `pool warm <repo> --count N [--include PATH]... [--allow PATH]...` | Fills the pool up to `N` spares for `HEAD` with these includes and allowed files |
 | `pool claim <repo> <dest> [--branch NAME] [--allow PATH]...` | Hands over one spare |
 | `pool status <repo>` | Spares that are ready, and spares for other commits |
 | `pool gc <repo> [--max-age-hours N]` | Removes what crashed runs left and spares of that age (default 168 hours) |
 | `clone <src> <dst> [--trust-cache] [--skip GLOB]... [--allow PATH]...` | Clones a folder without Git |
-| `torture-check [--all] [--only N]` | The seventeen checks below |
+| `torture-check [--all] [--only N]` | The eighteen checks below |
 
 `create`, `pool warm` and `clone` also take `--allow-fallback` and `--keep-external-links`. The `pool` commands take
 `--pool-dir`; the default is `bsap-pool` in the shared `.git` folder.
@@ -228,6 +234,7 @@ other writes can distort the result. The refusal and fallback checks also need w
 15. Harmless names that look like secrets, and `--allow`
 16. Checked and trusted directory clones, copy isolation, skip globs, escaping links and invalid targets
 17. Tracked rule files, index flags, CLI exceptions, invalid patterns and blocked untracked files
+18. Worktree filters, limits, text and JSON agreement, and invalid list options
 
 ## Dependencies
 

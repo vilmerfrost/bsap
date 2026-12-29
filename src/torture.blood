@@ -1,6 +1,6 @@
 namespace bsap
 
-// `bsap torture-check`: seventeen ways to break a worktree tool. A check that cannot run here fails; it never
+// `bsap torture-check`: eighteen ways to break a worktree tool. A check that cannot run here fails; it never
 // counts as passed.
 
 /// Made up, and searched for in every copy that must not hold a secret.
@@ -12,7 +12,7 @@ pub struct CheckRow { pub number: u64, pub name: str, pub passed: bool, pub deta
 @derive(std.Json)
 pub struct TortureReport { pub ok: bool, pub passed: u64, pub total: u64, pub checks: Vec<CheckRow> }
 
-const NAMES: [str; 17] = [
+const NAMES: [str; 18] = [
     "native copy-on-write clones",
     "strict mode never fakes a clone",
     "edits stay on their side",
@@ -30,6 +30,7 @@ const NAMES: [str; 17] = [
     "harmless names and --allow",
     "directory clones and cache boundaries",
     "tracked config exceptions in .bsapallow",
+    "list filters, limits and usage errors",
 ]
 
 priv fn check_native(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
@@ -510,6 +511,42 @@ priv fn check_savings(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fai
     savings_on(lab, v.path())?
 }
 
+priv fn check_list(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+    let repo = lab.sample("orchard", 1)?
+    for (branch, dir) in [("fix/Login", "desk-a"), ("fix/Search", "desk-b"), ("docs/help", "desk-c"), ("fix/Other", "office")] {
+        let _ = lab.g(repo, ["worktree", "add", "-b", branch.clone(), "${lab.root}/$dir"])?
+    }
+    let all = read_json<ListReport>(lab.bsap(["list", repo.clone()], 0)?)?
+    need(all.total == 5 && all.shown == 5 && all.worktrees.len() == 5, "plain list lost rows")?
+    let by_repo = read_json<ListReport>(lab.bsap(["list", "${lab.root}/desk-a", "--filter", "RCHARD"], 0)?)?
+    need(by_repo.shown == 5, "repo name must match every linked checkout")?
+    let by_name = read_json<ListReport>(lab.bsap(["list", repo.clone(), "--filter", "oGiN"], 0)?)?
+    need(by_name.total == 1 && by_name.worktrees.len() == 1 && by_name.worktrees[0].branch == "fix/Login", "branch search failed")?
+    let args: Vec<str> = ["list", repo.clone(), "--filter", "DESK-", "--branch", "ix/", "--limit", "1"]
+    let r = read_json<ListReport>(lab.bsap(args, 0)?)?
+    need(r.total == 2 && r.shown == 1 && r.count == 1 && r.worktrees.len() == 1, "wrong filtered counts")?
+    let first = r.worktrees[0]
+    need(first.branch == "fix/Login" && first.path == "${lab.root}/desk-a", "limit changed Git order")?
+    let text = lab.start(lab.command(args, ""))?
+    need(text.status == (std.sys.Exit.Code { code: 0 }) && text.err.is_empty(), "text list failed")?
+    need(text.out == "Worktrees: 1 shown of 2\nworktree\t${first.branch}\t${first.path} [merged]\n", "text and JSON disagree")?
+    let empty = read_json<ListReport>(lab.bsap(["list", repo.clone(), "--branch", "desk-"], 0)?)?
+    need(empty.total == 0 && empty.shown == 0 && empty.worktrees.is_empty(), "branch search matched a path")?
+    let bad: Vec<Vec<str>> = [
+        ["--unknown"], ["--filter"], ["--branch"], ["--limit"], ["--filter="], ["--branch="],
+        ["--limit", "0"], ["--limit", "-1"], ["--limit", "no"], ["--json"],
+        ["--filter=a", "--filter", "b"], ["--branch=a", "--branch=b"], ["--limit=1", "--limit=2"],
+    ]
+    for options in bad {
+        let raw: Vec<str> = ["list", repo.clone()]
+        for arg in options { raw.push(arg.clone()) }
+        // Lab.bsap appends --json, including the duplicate flag case.
+        let err = read_json<ErrorReport>(lab.bsap(raw, 2)?)?
+        need(err.error == "usage" && err.exit == 2 && err.message.contains(options[0].split("=")[0]), "bad list diagnostic: ${err.message}")?
+    }
+    "5 worktrees, combined filters before limit, matching text and JSON, ${bad.len()} usage errors"
+}
+
 priv fn run_check(lab: Lab, number: u64) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Flaw } {
     match number {
         1 => check_native(lab)?,
@@ -529,6 +566,7 @@ priv fn run_check(lab: Lab, number: u64) -> str needs { std.sys.Fs, std.sys.Proc
         15 => check_allow(lab)?,
         16 => check_directory_clone(lab)?,
         17 => check_repo_patterns(lab)?,
+        18 => check_list(lab)?,
         _ => fail Flaw { why: "there is no check $number" },
     }
 }

@@ -1,8 +1,8 @@
 namespace bsap
 
-pub const VERSION: str = "2.5.1"
+pub const VERSION: str = "2.5.2"
 
-const HELP: str = r#"Use this instead of git worktree add or cp for copy-on-write worktrees and folders (bsap 2.5.1).
+const HELP: str = r#"Use this instead of git worktree add or cp for copy-on-write worktrees and folders (bsap 2.5.2).
 Use for disposable copies with explicit file exclusions. Start with a read-only list.
   bsap list . --json
   bsap create . ../work-copy --branch work-copy --json
@@ -14,9 +14,12 @@ Use for disposable copies with explicit file exclusions. Start with a read-only 
       with "secret" in their name. It never allows untracked files.
       Environment files and keys still need an explicit --allow PATH.
   bsap remove <worktree> [--force] [--json]
-  bsap list [repo] [--branch PATTERN] [--limit N] [--json]
+  bsap list [repo] [--filter TEXT] [--branch TEXT] [--limit N] [--json]
       Defaults to . and marks stale, missing and merged worktrees.
-      bsap list --branch 'feature/*' --limit 10 --json
+      --filter searches path, branch or repo name. --branch searches only
+      branch names. Both ignore case for substrings. Git globs like 'topic/*' still work with --branch.
+      Both filters apply before the positive limit. JSON reports total matches and shown rows (also count).
+      bsap list --filter login --branch fix --limit 10 --json
   bsap pool warm <repo> --count N [--include PATH]... [--allow PATH]...
               [--pool-dir DIR] [--keep-external-links] [--allow-fallback] [--json]
   bsap pool claim <repo> <dest> [--branch NAME] [--allow PATH]...
@@ -155,27 +158,48 @@ priv fn run_clone(g: Git, rest: Vec<str>) -> (str, str)
 }
 
 @derive(std.Json)
-pub struct ListReport { pub ok: bool, pub worktrees: Vec<WorktreeRow>, pub total: u64, pub count: u64 }
+pub struct ListReport { pub ok: bool, pub worktrees: Vec<WorktreeRow>, pub total: u64, pub count: u64, pub shown: u64 }
+
+priv fn folded(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c: u32 in text.chars() { out.push_char(std.text.fold_char(std.text.Char(c))) }
+    out
+}
 
 priv fn run_list(g: Git, rest: Vec<str>) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { BsapError } {
-    let a = Args.parse(rest, ["--limit","--branch"], ["--json"])?
-    if !a.words.is_empty() { a.expect(1, "list [repo] [--limit N] [--branch PATTERN]")? }
+    let a = Args.parse(rest, ["--filter", "--branch", "--limit"], ["--json"])?
+    if !a.words.is_empty() { a.expect(1, "list [repo] [--filter TEXT] [--branch TEXT] [--limit N] [--json]")? }
     let limit = a.number("--limit", std.u64.MAX)?
     if limit == 0 { fail .Usage { why: "--limit needs a positive number" } }
+    let filter = folded(a.one("--filter")?)
     let pattern = a.one("--branch")?
+    let glob = pattern.contains("*") || pattern.contains("?") || pattern.contains("[")
+    let branch = if glob { "" } else { folded(pattern) }
     let repo = Repo.open(g, if a.words.is_empty() { "." } else { a.words[0] })?
     let selected = Set.new<str>()
-    if pattern != "" {
+    if glob {
         let names = g.run(repo.top, ["branch", "--list", "--format=%(refname:strip=2)", "--", pattern.clone()])?
         for name in move names.lines() { let _ = selected.insert(move name) }
     }
-    let r = ListReport { ok: true, worktrees: [], total: 0, count: 0 }
-    for row in move list(g, repo)? {
-        if pattern != "" && !selected.contains(row.branch) { continue }
-        r.total += 1
-        if r.count < limit { r.worktrees.push(move row); r.count += 1 }
+    let rows = list(g, repo)?
+    // Git lists the primary checkout first even when invoked from a linked worktree.
+    let repo_name = if rows.is_empty() { "" } else { std.path.file_name(rows[0].path) ?? "" }
+    let search_rows = !filter.is_empty() && !folded(repo_name).contains(filter)
+    let shown: Vec<WorktreeRow> = []
+    let total: u64 = 0
+    for row in move rows {
+        if glob && !selected.contains(row.branch) { continue }
+        if search_rows || !branch.is_empty() {
+            let name = folded(row.branch)
+            if !branch.is_empty() && !name.contains(branch) { continue }
+            if search_rows && !name.contains(filter) && !folded(row.path).contains(filter) { continue }
+        }
+        total += 1
+        if shown.len() < limit { shown.push(move row) }
     }
-    let lines: Vec<str> = ["Worktrees: ${r.count} shown of ${r.total}"]
+    let count = shown.len()
+    let r = ListReport { ok: true, worktrees: move shown, total, count, shown: count }
+    let lines: Vec<str> = ["Worktrees: $count shown of $total"]
     for w in r.worktrees {
         let label = if w.branch.is_empty() { short_id(w.head) } else { w.branch.clone() }
         let marks: str = ""
@@ -272,6 +296,23 @@ test "show help before pool and copy operations but respect literal arguments" {
     assert !wants_help(["clone","--","--help"]) && !wants_help(["pool","--","--help"])
 }
 
+test "list rejects invalid options before opening a repository" {
+    provide { std.sys.Host } {
+        let g = Git { env: [], stop_at: "" }
+        for flag in ["--filter", "--branch", "--limit"] {
+            assert (try run_list(g, [flag.clone()])) is .Err(.Usage { .. })
+            assert (try run_list(g, ["$flag="])) is .Err(.Usage { .. })
+            assert (try run_list(g, [flag.clone(), "--json"])) is .Err(.Usage { .. })
+            assert (try run_list(g, ["$flag=1", flag.clone(), "2"])) is .Err(.Usage { .. })
+        }
+        for value in ["0", "-1", "1.5", "18446744073709551616"] {
+            assert (try run_list(g, ["--limit", value.clone()])) is .Err(.Usage { .. })
+        }
+        assert (try run_list(g, ["--unknown"])) is .Err(.Usage { .. })
+        assert (try run_list(g, ["--json", "--json"])) is .Err(.Usage { .. })
+    }
+}
+
 test "list filters before limit and shows merged and prunable rows" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bsap-list")?
@@ -281,13 +322,23 @@ test "list filters before limit and shows merged and prunable rows" {
         let g = Git { env: lab.git.env.clone(), stop_at: "" }
         let repo = lab.sample("repo", 2)?
         let _ = g.run(repo, ["worktree","add","-b","topic/one","$root/one"])?
-        let _ = g.run(repo, ["worktree","add","-b","topic/two","$root/two"])?
+        let _ = g.run(repo, ["worktree","add","-b","topic/two","$root/desk-two"])?
         let limited = run_list(g, [repo.clone(),"--branch","topic/*","--limit","1"])?
         assert limited.1.contains("1 shown of 2") && limited.1.contains("[merged]")
+        let both = run_list(g, [repo.clone(), "--filter=OPIC/", "--branch", "PiC", "--limit=1", "--json"])?
+        assert both == limited
+        let report = std.json.decode<ListReport>(both.0)?
+        assert report.total == 2 && report.shown == 1 && report.count == report.worktrees.len()
+        assert both.1.contains(report.worktrees[0].path) && both.1.contains(report.worktrees[0].branch)
+        let path = run_list(g, [repo.clone(), "--filter", "DESK-", "--branch", "opic"])?
+        assert path.1.contains("1 shown of 1") && path.1.contains("$root/desk-two")
+        let none = run_list(g, [repo.clone(), "--filter", "DESK-", "--branch", "one"])?
+        assert none.1 == "Worktrees: 0 shown of 0"
+        assert run_list(g, ["$root/desk-two", "--filter", "REPO"])? == run_list(g, [repo.clone()])?
+        assert folded("Ångström").contains(folded("GSTRÖ"))
         std.sys.Fs.rename("$root/one","$root/moved")?
         let missing = run_list(g, [repo.clone(),"--branch","topic/one"])?
         assert missing.1.contains("[missing]") && missing.1.contains("[stale]")
-        assert (try run_list(g, ["--limit","2","--limit","3"])) is .Err(.Usage { .. })
     }
 }
 
