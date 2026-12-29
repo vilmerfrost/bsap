@@ -163,7 +163,8 @@ for escaping links. It conflicts with `--keep-external-links`. JSON reports `dir
 `bytes_measured`. Trusted directory clones count files, but skip individual size lookups.
 For these clones `bytes_measured` is false and `bytes_logical` is zero.
 
-`--skip`, entries that need filtering, and Linux use the fenced per-file copy. Linux tries
+`--allow` and `--skip` always select the fenced per-file copy, even with `--trust-cache`.
+Linux and entries that need filtering also use this path. Linux tries
 `FICLONE` and requires `--allow-fallback` for a byte copy. A skip pattern without a slash
 matches names at any depth. Other skip patterns and all repository patterns match from the root.
 `*` and `?` match within a component. A whole `**` component spans zero or more components.
@@ -181,6 +182,7 @@ bsap create . ../deck --branch deck --allow talk/slides.key
 
 - **`--allow PATH`** lets one file in although its name is fenced. Give the exact path from the top of the source, case included,
   and repeat the option for more files. It takes no folders and no patterns. A path that would change nothing is an error.
+  An allowance never extends to other hard links. Skipping the file or a parent folder still hides the file and its aliases.
 - In `create` and `pool warm` the file is tracked, or lies in an `--include`. `pool claim` writes a tracked file from the commit; a file
   from an include has to be allowed when the pool is warmed. A spare keeps what it was warmed with, and `claim --json` lists it in `allow`.
 - **`clone` looks at its source too.** It refuses a folder of secrets, one inside such a folder, and a link to one, before it copies
@@ -196,6 +198,7 @@ For example, `bsap pool claim . ../worker --include deps --include tools` requir
 Unrequested extras stay on the spare. The claim reports them. A tracked allowance can come from the commit.
 Warm and claim inspect the current commit's folder. Garbage collection moves expired spares into one locked staging
 folder and releases the claim lock before deleting their Git metadata and files. Only recovery needs to scan all registrations.
+When pruning empty commit folders, `pool gc` leaves hidden staging folders alone so pending claims can finish.
 
 With `--branch`, `create` and `claim` also hold one branch lock for the whole repository, from the first look at the branch until
 the worktree is in place. The others wait up to 30 seconds and then find the branch taken. The kernel drops the lock when its
@@ -239,7 +242,7 @@ other writes can distort the result. The refusal and fallback checks also need w
 1. Native clones, no byte copies
 2. Strict mode on a volume without clones
 3. Edits on both sides stay apart, also one that keeps its size and time
-4. Byte fallback
+4. Byte fallback with a buffer of at least 64 KiB after hashing a one-byte file
 5. Links that escape, and a folder that changes places with a link, atomically and all the time, during 20 clones
 6. `SIGKILL` at 10 points of `create`, `claim` and `clone`
 7. Races of claims for the same spare
@@ -254,9 +257,9 @@ other writes can distort the result. The refusal and fallback checks also need w
 16. Checked and trusted directory clones, copy isolation, skip globs, escaping links and invalid targets
 17. Tracked rule files, index flags, CLI exceptions, invalid patterns and blocked untracked files
 18. Worktree filters, limits, text and JSON agreement, and invalid list options
-19. Hard links under fenced and skipped folders, exact allowances and relative Git pointers
+19. Hard links under fenced and skipped folders, overlapping allowances and skips, and relative Git pointers
 20. Sparse clone counts, read-only dependency directories and forced removal
-21. Mixed spares, multiple include requirements, untracked allowances and garbage collection across commits
+21. Mixed spares, multiple include requirements, untracked allowances and garbage collection that preserves staging folders
 22. Missing spares, bare repositories, structured errors, scoped help and example paths
 
 ## Dependencies

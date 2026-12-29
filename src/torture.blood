@@ -115,9 +115,29 @@ priv fn fallback_on(lab: Lab, place: str) -> str needs { std.sys.Fs, std.sys.Pro
     "files_copied_fallback=12 files_cloned_cow=0, worktree clean"
 }
 
-priv fn check_fallback(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
+priv fn check_fallback(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc, bcow.CowSys } fails { Flaw } {
     let v = lab.volume("fallback", "HFS+", 20)?
     defer Volume.close(move v, lab)?
+    // Force clone_leaf across volumes with the same buffer used to verify the previous sibling.
+    put("${lab.root}/one", "x")?
+    put("${lab.root}/next", "second file")?
+    try {
+        let one = std.sys.Fs.open("${lab.root}/one", .Read)?
+        defer std.sys.Fs.close_quiet(move one)
+        let next = std.sys.Fs.open("${lab.root}/next", .Read)?
+        defer std.sys.Fs.close_quiet(move next)
+        let to = open_folder(v.path())?
+        defer std.os.DirFd.close_quiet(move to)
+        let buffer = std.bytes.Bytes.new()
+        let _ = holds_blob(one, 1, "c1b0730e0133447badcfd47fd144e254807b06e1", mut buffer)?
+        need(buffer.len() == 1, "expected one byte after hashing")?
+        need(!clone_leaf(next, to, "next", 384, true, mut buffer)?, "expected a cross-volume copy")?
+        need(buffer.len() == 65536 && get("${v.path()}/next")? == "second file", "short fallback buffer or wrong bytes")?
+    } catch {
+        std.sys.IoError { path, kind } => fail io_flaw(path, kind),
+        std.os.Errno { code } => fail Flaw { why: "cross-volume copy failed: $code" },
+        _ => ?,
+    }
     fallback_on(lab, v.path())?
 }
 
@@ -551,7 +571,7 @@ priv fn check_list(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails 
     "5 worktrees, combined filters before limit, matching text and JSON, ${bad.len()} usage errors"
 }
 
-priv fn run_check(lab: Lab, number: u64) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Flaw } {
+priv fn run_check(lab: Lab, number: u64) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc, bcow.CowSys } fails { Flaw } {
     match number {
         1 => check_native(lab)?,
         2 => check_strict(lab)?,
@@ -581,7 +601,7 @@ priv fn run_check(lab: Lab, number: u64) -> str needs { std.sys.Fs, std.sys.Proc
 
 /// Runs all checks, or the one that `--only` names.
 pub fn torture_check(raw: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc, bcow.CowSys } fails { std.sys.IoError }
 {
     let picked = try { let a = Args.parse(raw, ["--only"], ["--all", "--json"])?; a.expect(0, "torture-check [--all] [--only N]")?; a.number("--only", 0)? } catch {
         e => return report_error(if raw.contains("--json") { ["torture-check", "--json"] } else { ["torture-check"] }, e)?,

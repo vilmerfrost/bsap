@@ -7,6 +7,18 @@ priv fn hard_alias(source: str, alias: str) needs { std.sys.Fs } fails { Flaw } 
 
 priv fn check_hidden_links(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
     let root = lab.root.clone()
+    // Keep this source free of other fenced names that would already disable the APFS directory clone.
+    let exact = "$root/exact"
+    put("$exact/secret.pem", MARKER)?
+    put("$exact/sub/.env", MARKER)?
+    hard_alias("$exact/secret.pem", "$exact/harmless_pem.txt")?
+    hard_alias("$exact/sub/.env", "$exact/harmless_env.txt")?
+    let a = read_json<CloneReport>(lab.bsap(["clone", exact, "$root/named", "--allow", "secret.pem", "--allow", "sub/.env"], 0)?)?
+    need(!a.directory_clone && a.secrets_skipped == 2 && files_below("$root/named")? == ["secret.pem", "sub/.env"], "allowed aliases leaked")?
+    put("$root/overlap/skipped/key.pem", MARKER)?
+    hard_alias("$root/overlap/skipped/key.pem", "$root/overlap/harmless_from_skipped.txt")?
+    let _ = lab.bsap(["clone", "$root/overlap", "$root/pruned", "--skip", "skipped", "--allow", "skipped/key.pem"], 0)?
+    need(names("$root/pruned")?.is_empty(), "a skipped allowance exposed a hard link")?
     let src = "$root/source"
     for name in [".ssh", ".aws", ".gnupg", ".azure"] {
         put("$src/$name/sub/plain", MARKER)?
@@ -88,7 +100,10 @@ priv fn check_pool_selection(lab: Lab) -> str needs { std.sys.Fs, std.sys.Proces
     let empty = read_json<ErrorReport>(lab.bsap(["pool", "claim", repo.clone(), "$root/empty"], 3)?)?
     need(empty.other_base == Option.Some(3) && empty.pool_dir == all.pool_dir && !empty.hint.is_empty(), "missing pool recovery data")?
     let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "2"], 0)?
+    let stage = "${all.pool_dir}/.bsap-staging-54321-12345678901234567890"
+    folder(stage)?
     let gc = read_json<GcReport>(lab.bsap(["pool", "gc", repo.clone(), "--max-age-hours", "0"], 0)?)?
+    need(present(stage), "gc pruned an empty claim staging directory")?
     need(gc.spares_expired == 5 && gc.spares_left == 0 && names("${all.pool_dir}/journal")?.is_empty(), "batch gc leaked spares or locks")?
     let rows = read_json<ListReport>(lab.bsap(["list", repo, "--kind", "spare"], 0)?)?
     need(rows.total == 0 && present("$root/a") && present("$root/b"), "gc removed claimed trees or left registrations")?

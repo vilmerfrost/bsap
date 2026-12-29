@@ -81,8 +81,13 @@ pub fn check_plain(option: str, path: str) fails { BsapError } {
 
 /// Why `rel` may not be copied, with the name of the root in mind.
 pub fn CopyRules.denied(r: CopyRules, rel: str) -> Option<str> {
-    if denied(rel, r.allow) is .Some(why) { return .Some(why.clone()) }
-    if r.above.is_empty() || r.allow.contains(rel) { return .None }
+    r.check_name(rel, r.allow)
+}
+
+// Hard-link checks pass no exceptions. An allowance applies to a path, never to its inode.
+priv fn CopyRules.check_name(r: CopyRules, rel: str, allow: Vec<str>) -> Option<str> {
+    if denied(rel, allow) is .Some(why) { return .Some(why.clone()) }
+    if r.above.is_empty() || allow.contains(rel) { return .None }
     denied("${r.above}/$rel", [])
 }
 
@@ -169,6 +174,16 @@ pub enum Outcome {
     Stopped { error: BsapError },
 }
 
+priv fn copy_bytes(src: std.os.Fd, dst: std.os.Fd, mut buffer: std.bytes.Bytes) needs { std.os.Libc } fails { std.os.Errno } {
+    // holds_blob leaves only its last read in the shared batch buffer.
+    if buffer.len() < 65536 { buffer.resize(65536, 0) }
+    loop {
+        let got = src.read(mut buffer.slice_mut(0, buffer.len()))?
+        if got == 0 { break }
+        std.os.write_all(dst, buffer.view_range(0, got))?
+    }
+}
+
 // Both roots are private or pinned. O_EXCL protects files Git already wrote.
 // Only unsupported clone operations may take the explicit byte-copy fallback.
 priv fn clone_leaf(src: std.os.Fd, to: std.os.DirFd, leaf: str, mode: u32, fallback: bool, mut buffer: std.bytes.Bytes) -> bool
@@ -206,12 +221,7 @@ priv fn clone_leaf(src: std.os.Fd, to: std.os.DirFd, leaf: str, mode: u32, fallb
     }
     if !native {
         if !fallback { fail std.os.Errno { code: std.os.ENOTSUP } }
-        if buffer.is_empty() { buffer = std.bytes.Bytes.zeroed(65536) }
-        loop {
-            let got = src.read(mut buffer.slice_mut(0, buffer.len()))?
-            if got == 0 { break }
-            std.os.write_all(dst, buffer.view_range(0, got))?
-        }
+        copy_bytes(src, dst, mut buffer)?
     }
     std.os.fchmod(dst.borrow().raw_fd(), mode & 511)?
     native
@@ -330,8 +340,8 @@ priv fn collect_hidden(root: str, rules: CopyRules, mut walk: Walk) needs { std.
                 let path = "$rel/${entry.name}"
                 let seen = std.sys.stat_meta(dir.fstatat(entry.name, std.os.AT_SYMLINK_NOFOLLOW)?)
                 if seen.kind is .Dir {
-                    walk.deferred.push((path.clone(), fenced || rules.denied(path) is .Some(_)))
-                } else if seen.kind is .File && seen.nlink > 1 && (fenced || rules.denied(path) is .Some(_)) {
+                    walk.deferred.push((path.clone(), fenced || rules.check_name(path, []) is .Some(_)))
+                } else if seen.kind is .File && seen.nlink > 1 && (fenced || rules.check_name(path, []) is .Some(_)) {
                     if seen.file_id() is .Some(id) { let _ = walk.secrets.insert(id) }
                 }
             }
@@ -347,7 +357,7 @@ priv fn visit(root: str, move rel: str, dest: str, rules: CopyRules, mut walk: W
     if rules.into_worktree && leaf == ".git" { count.others_skipped += 1; return }
     let seen = try { std.sys.Fs.lstat("$root/$rel")? } catch { std.sys.IoError { path: _, kind } => fail io_failure("look at", rel, kind) }
     let skip = skipped(rules.skip, rel, leaf)
-    let fenced = rules.denied(rel) is .Some(_)
+    let fenced = if skip { rules.check_name(rel, []) is .Some(_) } else { rules.denied(rel) is .Some(_) }
     if skip || (fenced && !(seen.kind is .Dir && leads_to_allowed(rel, rules.allow))) {
         if !skip { count.secret(rel) }
         if seen.kind is .Dir { walk.deferred.push((rel.clone(), fenced)) }
@@ -369,7 +379,7 @@ priv fn visit(root: str, move rel: str, dest: str, rules: CopyRules, mut walk: W
     if leaf == ".git" && foreign_pointer(root, rel) { count.others_skipped += 1; return }
     if seen.nlink > 1 {
         if !rules.allow.contains(rel) { walk.has_links = true }
-        else if denied(rel, []) is .Some(_) && seen.file_id() is .Some(id) { let _ = walk.secrets.insert(id) }
+        else if rules.check_name(rel, []) is .Some(_) && seen.file_id() is .Some(id) { let _ = walk.secrets.insert(id) }
     }
     walk.files.push(Pending { id: seen.file_id(), rel: move rel })
 }

@@ -48,6 +48,70 @@ test "create reads only committed rules and never extends an include with repo p
     }
 }
 
+test "allowed hard links stay private even when skipped" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-links")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let src = "$root/.kube"
+        put("$src/config", MARKER)?
+        hard_alias("$src/config", "$src/public")?
+        let ask = CloneAsk { from: src, to: "$root/allowed", rules: CopyRules { allow: ["config"], allow_fallback: true } }
+        let (allowed, _, _) = clone_folder(Git.load(), ask)?
+        assert !allowed.directory_clone && files_below(ask.to)? == ["config"]
+        ask.to = "$root/skipped"
+        ask.rules.skip = ["config"]
+        let _ = clone_folder(Git.load(), ask)?
+        assert files_below(ask.to)?.is_empty()
+    }
+}
+
+test "skipped subtree keeps allowed hard links fenced" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-skip")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        put("$root/src/skipped/key.pem", MARKER)?
+        hard_alias("$root/src/skipped/key.pem", "$root/src/alias")?
+        let rules = CopyRules { allow: ["skipped/key.pem"], skip: ["skipped"], allow_fallback: true }
+        let _ = clone_folder(Git.load(), CloneAsk { from: "$root/src", to: "$root/to", rules })?
+        assert files_below("$root/to")?.is_empty()
+    }
+}
+
+test "gc preserves empty staging folders and prunes empty commit folders" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-gc")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let lab = Lab.open(std.sys.Fs.resolve(tmp.path())?)?
+        let repo = Repo.open(lab.git, lab.sample("repo", 1)?)?
+        let pool = pool_folder(repo, "")?
+        let stage = "$pool/.bsap-staging-54321-12345678901234567890"
+        folder(stage)?
+        folder("$pool/${repo.head}")?
+        let _ = gc(repo, "", 0)?
+        assert present(stage) && !present("$pool/${repo.head}")
+    }
+}
+
+test "byte fallback restores its buffer after hashing one byte" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-buffer")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        put("$root/one", "x")?
+        let src = std.sys.Fs.open("$root/one", .Read)?
+        defer std.sys.Fs.close_quiet(move src)
+        let dst = std.sys.Fs.open("$root/out", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move dst)
+        let buffer = std.bytes.Bytes.new()
+        assert holds_blob(src, 1, "c1b0730e0133447badcfd47fd144e254807b06e1", mut buffer)?
+        assert buffer.len() == 1
+        copy_bytes(src, dst, mut buffer)?
+        assert buffer.len() == 65536 && get("$root/out")? == "x"
+    }
+}
+
 test "trusted clone still checks links, filters and missing paths" {
     provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bsap-cache")?

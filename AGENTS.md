@@ -2,7 +2,7 @@
 
 Build with Blood 0.0.26. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
-On APFS, `clone` scans the source and checks the staged directory clone before publishing. Only `--trust-cache` skips scanning ordinary names. Check links even then. `--skip GLOB` and Linux use the filtered per-file path. New APFS include directories use checked directory clones. Fall back for links or fenced names.
+On APFS, `clone` scans the source and checks the staged directory clone before publishing. Only `--trust-cache` skips scanning ordinary names. Check links even then. `--allow PATH`, `--skip GLOB` and Linux use the filtered per-file path. New APFS include directories use checked directory clones. Fall back for links or fenced names.
 Pin parent directories for batches of siblings. Check aliases under fenced and skipped folders when hard links are queued.
 Keep relative Git pointers only inside the copy. Count only sparse files left after reapply. Preserve read-only directories and support forced removal.
 Show up to three secret and link paths per category in text. Keep successful setup cleanup local. GC releases the claim lock before deleting trees.

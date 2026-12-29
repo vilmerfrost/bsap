@@ -115,7 +115,8 @@ priv fn try_directory(from: str, stage: str, leaf: str, rules: CopyRules, truste
 priv fn directory_copy(from: str, stage: str, leaf: str, rules: CopyRules, trusted: bool) -> Option<CopyCount>
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs } fails { BsapError }
 {
-    if !(std.os.target() is .MacOs) || !rules.skip.is_empty() || !one_volume(from, stage) { return .None }
+    // Only the per-file walk can limit an allowance to one name of a hard-linked file.
+    if !(std.os.target() is .MacOs) || !rules.skip.is_empty() || !rules.allow.is_empty() || !one_volume(from, stage) { return .None }
     // A volume may support regular-file clones only. Failure of the tree
     // operation never grants permission to fall back to copying bytes.
     let created = false

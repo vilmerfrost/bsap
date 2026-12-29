@@ -319,7 +319,8 @@ pub fn gc(repo: Repo, pool_dir: str, max_age_hours: u64) -> GcReport
             folders.push(spare.folder.clone())
         }
         for group in std.sys.Fs.list(pool) ?? [] {
-            if group.kind is .Dir && group.name.len() >= 40 && (std.sys.Fs.list("$pool/${group.name}") ?? []).is_empty() {
+            // A claim waiting for this lock can already own an empty .bsap-staging-* directory.
+            if group.kind is .Dir && !group.name.starts_with(".") && group.name.len() >= 40 && (std.sys.Fs.list("$pool/${group.name}") ?? []).is_empty() {
                 try { std.sys.Fs.remove("$pool/${group.name}")? } catch {
                     std.sys.IoError { path, kind } => {
                         if !(kind is .NotEmpty) && !(kind is .NotFound) { fail BsapError.Io { step: "prune", path, why: std.sys.IoKind.message(kind) } }
