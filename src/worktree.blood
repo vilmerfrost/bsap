@@ -268,7 +268,7 @@ priv fn restrict_sparse(g: Git, tree: str, mut plan: TreePlan) needs { std.sys.P
 }
 
 /// Registers the worktree and fills it, all inside the staging folder.
-priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Setup, rules: CopyFilter) -> Built
+priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Setup, rules: CopyFilter, patterns: Vec<str>) -> Built
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
 {
     let native = can_clone(repo.top, setup.dir)
@@ -281,7 +281,6 @@ priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Set
     let _ = g.run(tree, ["-c", "index.version=2", "-c", "core.splitIndex=false", "read-tree", base.clone()])?
     let sparse_text = g.ask(tree, ["config", "--type=bool", "--get", "core.sparseCheckout"])? ?? ""
     let sparse = sparse_text.trim() == "true"
-    let patterns: Vec<str> = if ask.spare { [] } else { repo_patterns(repo.top)? }
     let plan = plan_tree(g, repo, tree, rules, patterns)?
     let count = CopyCount {}
     if sparse { restrict_sparse(g, tree, mut plan) }
@@ -316,6 +315,7 @@ priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Set
     // needs this note before publication, never during the private build.
     write_note(folder, Note {
         base: base.clone(), created_ms: wall_ms(), spare: ask.spare, includes: ask.includes.clone(), allow: ask.allow.clone(),
+        pattern_key: pattern_key(patterns),
         copy_method: count.method(), cow_supported: .Some(native), files_cloned_cow: .Some(count.files_cloned_cow),
         files_copied_fallback: .Some(count.files_copied_fallback),
     })?
@@ -369,6 +369,13 @@ priv fn install_on_branch(g: Git, repo: Repo, r: Ready, base: str, to: str)
 pub fn create(g: Git, repo: Repo, ask: CreateAsk) -> CreateReport
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
 {
+    create_with_patterns(g, repo, ask, repo_patterns(repo.top)?)?
+}
+
+// Warm validates once, even on a cache hit. Plan and record that same snapshot.
+priv fn create_with_patterns(g: Git, repo: Repo, ask: CreateAsk, patterns: Vec<str>) -> CreateReport
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
+{
     let start = std.perf.now_ns()
     let _ = sweep(repo.common)?
     let to = fresh_path(ask.dest)?
@@ -383,7 +390,7 @@ pub fn create(g: Git, repo: Repo, ask: CreateAsk) -> CreateReport
     let fd = setup.start()?
     defer std.sys.Fs.close_quiet(move fd)
     let done = try {
-        let built = build(g, repo, ask, to, base, setup, rules)?
+        let built = build(g, repo, ask, to, base, setup, rules, patterns)?
         let ready = Ready { tree: built.tree.clone(), folder: built.folder.clone(), branch: ask.branch.clone(), spare: ask.spare }
         if ask.branch.is_empty() { install(g, ready, to)? } else { install_on_branch(g, repo, ready, base, to)? }
         built.report

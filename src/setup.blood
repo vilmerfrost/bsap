@@ -25,6 +25,8 @@ pub struct Note {
     pub includes: Vec<str>,
     /// The secrets that `--allow` let in.
     pub allow: Vec<str> = [],
+    /// Digest of the parsed .bsapallow used to build this spare. Empty for legacy spares.
+    pub pattern_key: str = "",
     /// Older spares have no measurements. Keep them claimable without guessing.
     pub copy_method: str = "unknown",
     pub cow_supported: Option<bool> = .None,

@@ -4,7 +4,7 @@
 
 Start with `bsap list . --json`. Use `bsap --version` to check the installed build and `bsap list --help` for syntax. In managed repositories follow the local runner and approval rules. In other repositories, run the CLI directly. A missing command exits 2.
 
-Use `bsap pool status . --json` before claiming a spare. Exit 3 means no spare matches the requested HEAD and includes, 4 means refusal and 5 means the volume cannot clone. Choose `--allow-fallback` only when a byte copy is acceptable.
+Use `bsap pool status . --json` before claiming a spare. Exit 3 means no spare matches HEAD, `.bsapallow` and the requested includes, 4 means refusal and 5 means the volume cannot clone. Choose `--allow-fallback` only when a byte copy is acceptable.
 
 Use plain `bsap clone` for a checked copy. Reserve `--trust-cache` for a dependency cache you have already checked for secrets.
 
@@ -16,7 +16,7 @@ JSON includes the primary `repo` path and `head` commit even for an empty select
 Unknown, incomplete or repeated list options exit 2. Use `bsap list --help` or `bsap pool claim --help` for command syntax.
 Usage errors give a one-line help hint on stderr. JSON errors stay on stdout. A `branch_taken` error includes `branch`, `reason` and `hint`.
 A `pool_empty` error includes `base`, `pool_dir`, `other_base` and `hint`. A claim selects the oldest HEAD spare with every requested
-`--include PATH` and every untracked `--allow PATH`. Missing includes exit 3. Unavailable untracked allowances exit 2.
+`--include PATH`, matching `.bsapallow` rules and every untracked `--allow PATH`. Missing includes or mismatched rules exit 3. Unavailable untracked allowances exit 2.
 
 Git-prunable or missing worktrees are marked stale. A missing locked spare keeps its kind and managed status.
 A merged linked branch has a tip reachable from the primary HEAD, including a bare repository's HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.
@@ -76,9 +76,9 @@ Every command takes `--json`. An unknown option is an error.
 | `create <repo> <dest> [--branch NAME] [--from REF] [--include PATH]... [--allow PATH]...` | Makes a worktree |
 | `remove <worktree> [--force]` | Removes a linked worktree, keeps its branch. Git refuses one with changes unless `--force` |
 | `list [repo] [--filter TEXT] [--branch TEXT] [--stale] [--merged] [--kind KIND] [--limit N]` | Filter and count main, linked and spare worktrees |
-| `pool warm <repo> --count N [--include PATH]... [--allow PATH]...` | Fills the pool up to `N` spares for `HEAD` with these includes and allowed files |
+| `pool warm <repo> --count N [--include PATH]... [--allow PATH]...` | Fills the pool up to `N` spares matching `HEAD`, `.bsapallow`, includes and allowed files |
 | `pool claim <repo> <dest> [--branch NAME] [--include PATH]... [--allow PATH]...` | Hands over one spare |
-| `pool status <repo>` | Spares that are ready, and spares for other commits |
+| `pool status <repo>` | Spares that are ready, have different rules or belong to other commits |
 | `pool gc <repo> [--max-age-hours N]` | Removes what crashed runs left and spares of that age (default 168 hours) |
 | `clone <src> <dst> [--trust-cache] [--skip GLOB]... [--allow PATH]...` | Clones a folder without Git |
 | `torture-check [--all] [--only N]` | The 22 checks below |
@@ -91,7 +91,7 @@ Every command takes `--json`. An unknown option is an error.
 | 0 | Done |
 | 1 | Failed: git, a missing path, a system error |
 | 2 | Wrong usage |
-| 3 | No spare for `HEAD` with the requested includes |
+| 3 | No spare matching `HEAD`, `.bsapallow` and the requested includes |
 | 4 | Refused: the destination exists, a secret or a folder of secrets was named, the branch is taken, another volume |
 | 5 | No copy-on-write here |
 
@@ -143,7 +143,7 @@ A successful claim also reports `pool_dir`, `worktree_path`, `branch`, `base` an
 
 ### Repository exceptions for tracked rules
 
-`create` reads `.bsapallow` from the source checkout. List only reviewed, public rules whose names
+`create` and `pool warm` read `.bsapallow` from the source checkout. List only reviewed, public rules whose names
 trigger the secret fence. For example, a repository that documents secret detection can use
 
 ```text
@@ -160,7 +160,8 @@ Git writes the matching regular file from the selected commit and leaves its ind
 Only fenced config filenames containing `secret` qualify. Environment files, private keys, protected
 credential directories and other high-risk names still need an exact `--allow PATH`. The two options
 can be used together. Repository patterns never admit untracked files, even in an `--include`.
-Neither `clone` nor the pool uses these patterns.
+`clone` ignores these patterns. Invalid or symlinked rule files cause `create`, `pool warm` and
+`pool claim` to exit 2 without publishing a worktree or consuming a spare.
 
 ### Directory clones
 
@@ -215,8 +216,14 @@ bsap create . ../deck --branch deck --allow talk/slides.key
 ## The pool
 
 A spare is a finished worktree at `HEAD`, locked against `git worktree prune`. `claim` holds the pool lock only while it moves
-one spare out with a rename, so two callers never get the same one. A claim needs a spare for the current `HEAD`: warm the
-pool again after a commit. A claim cannot leave its volume; put `--pool-dir` on the volume of the destinations.
+one spare out with a rename, so two callers never get the same one. Warm the pool again after a commit
+or a change to the source checkout's `.bsapallow` patterns. A claim cannot leave its volume.
+Put `--pool-dir` on the volume of the destinations.
+
+`pool claim` checks the current patterns against the digest saved at warm time. Blank lines and comments
+do not affect the match. Older spares without a digest match only an empty or absent pattern list.
+`pool status --json` counts matching spares in `ready` and other spares at HEAD in `other_patterns`.
+If no spare matches, claim exits 3. Garbage collection can still remove spares with outdated rules.
 
 For example, `bsap pool claim . ../worker --include deps --include tools` requires both directories on one spare.
 Unrequested extras stay on the spare. The claim reports them. A tracked allowance can come from the commit.
@@ -279,7 +286,7 @@ other writes can distort the result. The refusal and fallback checks also need w
 14. 28 races of two processes for one branch: `claim`, `create`, and one of each
 15. Harmless names that look like secrets, and `--allow`
 16. Checked and trusted directory clones, copy isolation, skip globs, escaping links and invalid targets
-17. Tracked rule files, index flags, CLI exceptions, invalid patterns and blocked untracked files
+17. Committed rules in create, warm and claim, index flags, CLI exceptions, invalid rules and blocked secrets and links
 18. Worktree filters, limits, text and JSON agreement, and invalid list options
 19. Hard links under fenced and skipped folders, overlapping allowances and skips, and relative Git pointers
 20. Sparse clone counts, read-only dependency directories and forced removal

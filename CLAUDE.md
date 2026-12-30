@@ -11,7 +11,8 @@ Show up to three secret and link paths per category in text. Keep successful set
 Preserve the 64 KiB fallback buffer after hashing. GC must leave empty staging directories alone.
 `cow_supported` describes capability. `copy_method` comes from measured file counts. Persist these before publishing.
 Pool status and claim return warm measurements or `unknown` with null counts for old spares. Keep the claim lock through the staging rename.
-Only `create` reads `.bsapallow`. Git supplies matching tracked rule files from the commit. Keep these exceptions out of includes and the pool.
+`create` and `pool warm` let Git supply matching tracked rule files from the commit. Keep `.bsapallow` out of includes and clones.
+Match the parsed rules at warm, status and claim. Legacy spares match only empty rules. Invalid or symlinked rules exit 2 before publication.
 
 `bsap list [repo]` defaults to the current checkout. Try `bsap list --filter login --branch fix --limit 10 --json`.
 `--filter` searches the path, branch or primary checkout name. `--branch` searches only branch names.
@@ -21,7 +22,7 @@ JSON includes the primary `repo` path and `head` commit even for an empty select
 Unknown, incomplete or repeated list options exit 2. Use `bsap list --help` or `bsap pool claim --help` for command syntax.
 Usage errors give a one-line help hint on stderr. JSON errors stay on stdout. A `branch_taken` error includes `branch`, `reason` and `hint`.
 A `pool_empty` error includes `base`, `pool_dir`, `other_base` and `hint`. A claim selects the oldest HEAD spare with every requested
-`--include PATH` and every untracked `--allow PATH`. Missing includes exit 3. Unavailable untracked allowances exit 2.
+`--include PATH`, matching `.bsapallow` rules and every untracked `--allow PATH`. Missing includes or mismatched rules exit 3. Unavailable untracked allowances exit 2.
 
 Git-prunable or missing worktrees are marked stale. A missing locked spare keeps its kind and managed status.
 A merged linked branch has a tip reachable from the primary HEAD, including a bare repository's HEAD. This does not imply a clean working tree. `--include`, `--allow` and `--skip` remain repeatable where supported.

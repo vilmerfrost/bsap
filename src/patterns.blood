@@ -96,14 +96,23 @@ priv fn repo_patterns(top: str) -> Vec<str> needs { std.sys.Fs } fails { BsapErr
     parse_allow(text)?
 }
 
+// Old spares applied no repository exceptions. Ignore comments and blank lines
+// and keep the source checkout's rules out of the shared pool metadata.
+priv fn pattern_key(patterns: Vec<str>) -> str {
+    if patterns.is_empty() { return "" }
+    let hash = std.crypto.Sha256.new()
+    hash.update(std.text.join(patterns, "\n"))
+    std.enc.hex_str(hash.finish())
+}
+
 /// Keep environment, key and credential-directory denials even for a catch-all.
 priv fn repo_allowed(patterns: Vec<str>, path: str, reason: str) -> bool {
     if patterns.is_empty() || (reason != "credential file" && reason != "secrets file") { return false }
     if path.contains("\\") { return false }
     // A broad glob must not grant access to authentication files such as
     // .netrc or .npmrc, which share the same fence reason as secrets.toml.
-    let leaf = std.path.file_name(path) ?? ""
-    if !std.text.ascii_lower_str(leaf).contains("secret") { return false }
+    let leaf = std.text.ascii_lower_str(std.path.file_name(path) ?? "")
+    if leaf.starts_with(".env") || !leaf.contains("secret") { return false }
     let up = std.path.parent(path) ?? ""
     if !up.is_empty() && denied(up, []) is .Some(_) { return false }
     for pattern in patterns { if path_match(pattern, path) { return true } }

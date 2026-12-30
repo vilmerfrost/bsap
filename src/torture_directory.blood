@@ -42,7 +42,9 @@ priv fn check_repo_patterns(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process
     let repo = lab.sample("rules", 1)?
     let file = "config/rules/secrets.toml"
     put("$repo/$file", "public")?
-    put("$repo/.bsapallow", "# public rules\n\nconfig/rules/secrets.toml\n.env\ncache/**\nkeys/*\n")?
+    put("$repo/.bsapallow", "# public rules\n\nconfig/rules/secrets.toml\n.env\ncache/**\nkeys/*\n**/secrets.toml\n")?
+    link("../slides.key", "$repo/config/secrets.toml")?
+    for folder in [".ssh", ".aws", ".gnupg"] { put("$repo/$folder/secrets.toml", MARKER)? }
     for key in ["id_rsa", "id_ed25519", "test.key", "test.pem", ".env"] { put("$repo/keys/$key", MARKER)? }
     put("$repo/slides.key", "slides")?
     lab.commit(repo)?
@@ -60,8 +62,36 @@ priv fn check_repo_patterns(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process
         need(!present("$dest/keys/$key"), "repo exception opened a key or environment file")?
     }
     let _ = lab.bsap(["create", repo.clone(), "$root/blocked", "--include", ".env"], 4)?
+    let fill: Vec<str> = ["pool", "warm", repo.clone(), "--count", "1", "--include", "cache", "--allow-fallback"]
+    let claim_args: Vec<str> = ["pool", "claim", repo.clone(), "$root/worker", "--branch", "worker"]
+    let warmup = read_json<WarmReport>(lab.bsap(fill, 0)?)?
+    let spare = warmup.spares[0].worktree_path.clone()
+    need(present("$spare/$file") && get("$spare/$file")? == "public", "warm lost the committed rule")?
+    need(!present("$spare/keys/test.key") && !present("$spare/keys/.env") && files_below("$spare/cache")? == ["ok"], "warm opened a fenced file")?
+    put("$repo/.bsapallow", "../secrets.toml\n")?
+    let _ = lab.bsap(fill, 2)?
+    let _ = lab.bsap(claim_args, 2)?
+    move_to("$repo/.bsapallow", "$repo/bad")?
+    put("$repo/rules.txt", "$file\n")?
+    link("rules.txt", "$repo/.bsapallow")?
+    let _ = lab.bsap(fill, 2)?
+    let _ = lab.bsap(claim_args, 2)?
+    need(!present("$root/worker") && present(spare), "invalid rules published or consumed a spare")?
+    move_to("$repo/.bsapallow", "$repo/linked")?
+    let _ = lab.g(repo, ["checkout", "--", ".bsapallow"])?
+    let restored = read_json<StatusReport>(lab.bsap(["pool", "status", repo.clone()], 0)?)?
+    need(restored.ready == 1 && restored.spares.len() == 1, "invalid warm changed the pool")?
+    let _ = lab.bsap(claim_args, 0)?
+    let worker = "$root/worker"
+    need(!names("$worker/config")?.contains("secrets.toml"), "claim restored a symlink")?
+    for folder in [".ssh", ".aws", ".gnupg"] { need(!present("$worker/$folder/secrets.toml"), "claim opened a protected folder")? }
+    need(get("$worker/$file")? == "public" && files_below("$worker/cache")? == ["ok"], "claim lost rules or opened untracked secrets")?
+    need(lab.g(worker, ["ls-files", "-t", "--", file.clone()])?.trim() == "H $file", "claimed rule remains skip-worktree")?
+    for key in ["id_rsa", "id_ed25519", "test.key", "test.pem", ".env"] {
+        need(!present("$worker/keys/$key"), "claim opened a key or environment file")?
+    }
     put("$repo/.bsapallow", "../secrets.toml\n")?
     let _ = lab.bsap(["create", repo, "$root/invalid"], 2)?
     need(!present("$root/blocked") && !present("$root/invalid"), "refusal published a tree")?
-    "committed rules checked out, CLI exception kept, untracked secrets and tracked keys blocked"
+    "create, warm and claim kept committed rules, blocked secrets and refused invalid patterns"
 }

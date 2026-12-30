@@ -26,14 +26,17 @@ Use for disposable copies with explicit file exclusions. Start with a read-only 
       bsap list --filter login --branch fix --limit 10 --json
   bsap pool warm <repo> --count N [--include PATH]... [--allow PATH]...
               [--pool-dir DIR] [--keep-external-links] [--allow-fallback] [--json]
+      Apply .bsapallow to committed rule files as in create. It never allows untracked files.
       On Linux, pass --allow-fallback to permit byte copies when FICLONE is unavailable.
   bsap pool claim <repo> <dest> [--branch NAME] [--include PATH]...
               [--allow PATH]... [--pool-dir DIR] [--json]
-      Select the oldest HEAD spare with every requested include and untracked allowance.
+      Select the oldest HEAD spare matching .bsapallow and all requested includes and untracked allowances.
       Move one spare on the same volume. JSON includes worktree_path, branch, base,
       pool_dir, spares_left and the copy_method and file counts recorded at warm time.
-      Exit 3 if no spare has those includes. JSON reports pool_dir, base and other_base.
+      Exit 3 if no spare matches HEAD, .bsapallow and includes. Warm again after rule changes.
+      JSON reports pool_dir, base and other_base.
   bsap pool status <repo> [--pool-dir DIR] [--json]
+      ready counts spares matching HEAD and .bsapallow. other_patterns counts different rules at HEAD.
       Each spare shows its warm copy_method. Older spares report unknown and null counts.
   bsap pool gc <repo> [--max-age-hours N] [--pool-dir DIR] [--json]
   bsap clone <src> <dst> [--trust-cache] [--skip GLOB]... [--allow PATH]...
@@ -299,6 +302,7 @@ priv fn run_pool(g: Git, rest: Vec<str>) -> (str, str)
         a.expect(1, "pool status <repo>")?
         let r = status(Repo.open(g, a.words[0])?, a.one("--pool-dir")?)?
         let text = "${r.ready} spares ready for ${short_id(r.head)}, ${r.other_base} for other commits"
+        if r.other_patterns > 0 { text.push(", ${r.other_patterns} with different .bsapallow rules") }
         for row in r.spares { text.push("\n  ${row.path}  ${row.copy_method}") }
         return (std.json.encode(r), text)
     }

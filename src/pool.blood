@@ -28,6 +28,8 @@ pub struct StatusReport {
     pub ready: u64,
     /// Spares for other commits.
     pub other_base: u64,
+    /// Same commit, different repository exceptions.
+    pub other_patterns: u64 = 0,
     pub spares: Vec<SpareRow>,
 }
 
@@ -96,12 +98,12 @@ priv fn read_spares(repo: Repo, pool: str, base: str, mut out: Vec<Spare>) needs
     }
 }
 
-/// Claims and warming only need the current commit.
-priv fn spares_for(repo: Repo, pool: str, base: str) -> Vec<Spare> needs { std.sys.Fs } {
+/// A claim moves an already populated tree. Match both additions and revocations.
+priv fn spares_for(repo: Repo, pool: str, key: str) -> Vec<Spare> needs { std.sys.Fs } {
     let out: Vec<Spare> = []
-    read_spares(repo, pool, base, mut out)
+    read_spares(repo, pool, repo.head, mut out)
     out.sort_by { a, b => a.note.created_ms.cmp(b.note.created_ms) }
-    out
+    [s for s in move out if s.note.pattern_key == key]
 }
 
 /// Every finished spare of this repository, oldest first.
@@ -115,7 +117,7 @@ priv fn spares(repo: Repo, pool: str) -> Vec<Spare> needs { std.sys.Fs } {
     out
 }
 
-priv fn ready_count(all: Vec<Spare>, base: str) -> u64 {
+priv fn base_count(all: Vec<Spare>, base: str) -> u64 {
     let n: u64 = 0
     for spare in all { if spare.base == base { n += 1 } }
     n
@@ -130,30 +132,32 @@ pub struct WarmAsk {
     pub keep_external_links: bool = false,
 }
 
-/// Fills the pool up to `count` spares for HEAD with these includes and allowed files.
+/// Fills the pool up to `count` spares matching HEAD, repository rules, includes and allowed files.
 pub fn warm(g: Git, repo: Repo, ask: WarmAsk) -> WarmReport
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
 {
     let start = std.perf.now_ns()
+    let patterns = repo_patterns(repo.top)?
+    let key = pattern_key(patterns)
     let pool = pool_folder(repo, ask.pool_dir)?
     // One warm at a time, so that two of them do not both fill the pool. Claims go on meanwhile.
     let turn = lock_pool(pool, "warm")?
     defer std.sys.Fs.Lock.release(move turn)
     let have: u64 = 0
-    for spare in spares_for(repo, pool, repo.head) {
+    for spare in spares_for(repo, pool, key) {
         if spare.note.includes == ask.includes && spare.note.allow == ask.allow { have += 1 }
     }
     make_dirs("$pool/${repo.head}")?
     let made: Vec<CreateReport> = []
     while have + made.len() < ask.count {
         let (pid, nonce) = std.sys.Fs.temp_seed("spare")
-        made.push(create(g, repo, CreateAsk {
+        made.push(create_with_patterns(g, repo, CreateAsk {
             dest: "$pool/${repo.head}/spare-$pid-$nonce", from: repo.head.clone(), includes: ask.includes.clone(),
             allow: ask.allow.clone(), allow_fallback: ask.allow_fallback, keep_external_links: ask.keep_external_links, spare: true,
-        })?)
+        }, patterns)?)
     }
     WarmReport {
-        ok: true, base: repo.head.clone(), created: made.len(), ready: spares_for(repo, pool, repo.head).len(),
+        ok: true, base: repo.head.clone(), created: made.len(), ready: spares_for(repo, pool, key).len(),
         elapsed_ms: ms_since(start), spares: made, pool_dir: pool,
     }
 }
@@ -186,7 +190,7 @@ priv fn select_spare(left: Vec<Spare>, includes: Vec<str>, required: Vec<str>) -
 
 priv fn empty_pool(repo: Repo, pool: str) -> BsapError needs { std.sys.Fs } {
     let all = spares(repo, pool)
-    .PoolEmpty { base: repo.head.clone(), pool_dir: pool.clone(), other_base: all.len() - ready_count(all, repo.head) }
+    .PoolEmpty { base: repo.head.clone(), pool_dir: pool.clone(), other_base: all.len() - base_count(all, repo.head) }
 }
 
 /// Lets git write the allowed files that the spare was made without.
@@ -200,14 +204,14 @@ priv fn bring_back(g: Git, tree: str, allow: Vec<str>) needs { std.sys.Fs, std.s
     let _ = g.run(tree, write)?
 }
 
-priv fn move_out(g: Git, repo: Repo, pool: str, setup: Setup, to: str, ask: ClaimAsk) -> ClaimReport
+priv fn move_out(g: Git, repo: Repo, pool: str, setup: Setup, to: str, ask: ClaimAsk, key: str) -> ClaimReport
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BsapError }
 {
     let required: Vec<str> = []
     for path in ask.allow { if !tracked_at(g, repo, repo.head, path)? { required.push(path.clone()) } }
     let turn = lock_pool(pool, "claim")?
     let taken = try {
-        let left = spares_for(repo, pool, repo.head)
+        let left = spares_for(repo, pool, key)
         if select_spare(left, ask.includes, required)? is .Some(i) {
             let tree = take(left[i], setup, std.path.file_name(to) ?? "tree")?
             Option.Some((tree, left[i].folder.clone(), left[i].note.clone(), left.len() - 1))
@@ -248,14 +252,14 @@ pub struct ClaimAsk {
 }
 
 /// Moves a spare to `to` through a setup of its own.
-priv fn hand_over(g: Git, repo: Repo, pool: str, ask: ClaimAsk, to: str) -> ClaimReport
+priv fn hand_over(g: Git, repo: Repo, pool: str, ask: ClaimAsk, to: str, key: str) -> ClaimReport
     needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BsapError }
 {
     let common: Option<str> = .Some(repo.common.clone())
     let setup = Setup.plan(common, pool)?
     let fd = setup.start()?
     defer std.sys.Fs.close_quiet(move fd)
-    let moved = try move_out(g, repo, pool, setup, to, ask)
+    let moved = try move_out(g, repo, pool, setup, to, ask, key)
     let ended = try setup.settle(if moved is .Ok(_) { .None } else { common }, mut Swept { setups_removed: 0, worktrees_finished: 0 })
     let report = moved?
     ended?
@@ -264,14 +268,14 @@ priv fn hand_over(g: Git, repo: Repo, pool: str, ask: ClaimAsk, to: str) -> Clai
 
 /// `hand_over` with a branch. The branch lock covers the way back too: a branch made here is dropped only while
 /// nobody else can have taken it.
-priv fn hand_over_on_branch(g: Git, repo: Repo, pool: str, ask: ClaimAsk, to: str) -> ClaimReport
+priv fn hand_over_on_branch(g: Git, repo: Repo, pool: str, ask: ClaimAsk, to: str, key: str) -> ClaimReport
     needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BsapError }
 {
     let turn = lock_branches(repo)?
     defer std.sys.Fs.Lock.release(move turn)
     let made = take_branch(g, repo, ask.branch, repo.head)?
     errdefer { if made { let _ = drop_branch(g, repo, ask.branch, repo.head) } }
-    hand_over(g, repo, pool, ask, to)?
+    hand_over(g, repo, pool, ask, to, key)?
 }
 
 /// Hands one spare for HEAD to the caller. Two claims never get the same one.
@@ -280,6 +284,7 @@ pub fn claim(g: Git, ask: ClaimAsk) -> ClaimReport
 {
     let start = std.perf.now_ns()
     let repo = Repo.open(g, ask.repo)?
+    let key = pattern_key(repo_patterns(repo.top)?)
     let _ = sweep(repo.common)?
     let to = fresh_path(ask.dest)?
     let pool = pool_folder(repo, ask.pool_dir)?
@@ -287,7 +292,7 @@ pub fn claim(g: Git, ask: ClaimAsk) -> ClaimReport
     for path in ask.includes { check_plain("--include", path)? }
     // Before a spare is spent on a place or a branch that cannot be used.
     if !one_volume(pool, std.path.parent(to) ?? "/") { fail .BadDest { why: "`${ask.dest}` is on another volume than the pool; see --pool-dir" } }
-    let report = if ask.branch.is_empty() { hand_over(g, repo, pool, ask, to)? } else { hand_over_on_branch(g, repo, pool, ask, to)? }
+    let report = if ask.branch.is_empty() { hand_over(g, repo, pool, ask, to, key)? } else { hand_over_on_branch(g, repo, pool, ask, to, key)? }
     let us = (std.perf.now_ns() - start) / 1000
     report.elapsed_us = us
     report.elapsed_ms = us / 1000
@@ -298,14 +303,18 @@ pub fn status(repo: Repo, pool_dir: str) -> StatusReport needs { std.sys.Fs, std
     let pool = pool_folder(repo, pool_dir)?
     let all = spares(repo, pool)
     let now = wall_ms()
-    let ready = ready_count(all, repo.head)
+    let key = pattern_key(repo_patterns(repo.top)?)
+    let same_base = base_count(all, repo.head)
+    let ready: u64 = 0
+    for s in all { if s.base == repo.head && s.note.pattern_key == key { ready += 1 } }
     let rows = [SpareRow {
         path: s.path.clone(), base: s.base.clone(), includes: s.note.includes.clone(), allow: s.note.allow.clone(),
         copy_method: s.note.copy_method.clone(), cow_supported: s.note.cow_supported,
         files_cloned_cow: s.note.files_cloned_cow, files_copied_fallback: s.note.files_copied_fallback,
         age_minutes: now.saturating_sub(s.note.created_ms) / 60_000,
     } for s in all]
-    StatusReport { ok: true, pool_dir: pool, head: repo.head.clone(), ready, other_base: rows.len() - ready, spares: rows }
+    StatusReport { ok: true, pool_dir: pool, head: repo.head.clone(), ready, other_base: rows.len() - same_base,
+        other_patterns: same_base - ready, spares: rows }
 }
 
 /// Removes what crashed runs left behind, and spares that are at least `max_age_hours` old.

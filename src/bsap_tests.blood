@@ -7,7 +7,8 @@ test "repo patterns are relative, anchored and case sensitive" {
     assert path_match(patterns[0], "config/sub/rules/secreté.toml")
     assert !path_match(patterns[0], "Config/sub/secrets.toml")
     assert !path_match("*.toml", "sub/secrets.toml")
-    for path in [".env", ".env.local", "secret.pem", "secret.key", "id_ed25519", "id_rsa", ".npmrc", ".ssh/secrets.toml"] {
+    for path in [".env", ".env.local", ".environment.secret", "secret.pem", "secret.key", "id_ed25519", "id_rsa", ".npmrc",
+                 ".ssh/secrets.toml", ".aws/secrets.toml", ".gnupg/secrets.toml"] {
         assert !repo_allowed(["**"], path, denied(path, []) ?? "unfenced")
     }
     assert repo_allowed(["**"], "é.SECRET", denied("é.SECRET", []) ?? "unfenced")
@@ -45,6 +46,52 @@ test "create reads only committed rules and never extends an include with repo p
         move_to("$dir/.bsapallow", "$dir/rules")?
         link("rules", "$dir/.bsapallow")?
         assert (try repo_patterns(dir)) is .Err(.Usage { .. })
+    }
+}
+
+test "pool matches source rules at the same HEAD and only restores committed files" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-pool-rules")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let lab = Lab.open(root)?
+        let dir = lab.sample("from", 1)?
+        let file = "config/rules/secrets.toml"
+        put("$dir/$file", "committed")?
+        put("$dir/.env", MARKER)?
+        put("$dir/secret.key", MARKER)?
+        lab.commit(dir)?
+        put("$dir/$file", MARKER)?
+        put("$dir/local/secrets.toml", MARKER)?
+        let repo = Repo.open(lab.git, dir)?
+        let fill = WarmAsk { count: 1, includes: ["local"], allow_fallback: true }
+        let take_one = ClaimAsk { repo: dir.clone(), dest: "$root/to", branch: "worker" }
+        let _ = warm(lab.git, repo, fill)?
+        put("$dir/.bsapallow", "**\n")?
+        let stale = status(repo, "")?
+        assert stale.ready == 0 && stale.other_patterns == 1 && stale.other_base == 0
+        assert (try claim(lab.git, take_one)) is .Err(.PoolEmpty { .. })
+        assert !present(take_one.dest) && lab.g(dir, ["branch", "--list", "worker"])?.is_empty()
+        let fresh = warm(lab.git, repo, fill)?
+        assert fresh.created == 1 && fresh.ready == 1
+        let spare = fresh.spares[0].worktree_path
+        assert get("$spare/$file")? == "committed"
+        put("$dir/.bsapallow", "# public rules\n**\n")?
+        assert warm(lab.git, repo, fill)?.created == 0
+        let claimed = claim(lab.git, take_one)?
+        let tree = claimed.worktree_path
+        assert claimed.allow.is_empty() && get("$tree/$file")? == "committed"
+        assert !present("$tree/.env") && !present("$tree/secret.key") && !present("$tree/local/secrets.toml")
+        let _ = warm(lab.git, repo, fill)?
+        put("$dir/.bsapallow", "../secrets.toml\n")?
+        assert (try warm(lab.git, repo, fill)) is .Err(.Usage { .. })
+        take_one.dest = "$root/invalid"
+        take_one.branch = ""
+        assert (try claim(lab.git, take_one)) is .Err(.Usage { .. })
+        put("$dir/.bsapallow", "")?
+        let _ = claim(lab.git, take_one)?
+        assert !present("$root/invalid/$file")
+        assert (try claim(lab.git, ClaimAsk { repo: dir.clone(), dest: "$root/stale" })) is .Err(.PoolEmpty { .. })
     }
 }
 
@@ -331,7 +378,7 @@ test "a note from before --allow is still read" {
         defer std.r#test.TempDir.close(move tmp)?
         std.sys.write_text("${tmp.path()}/bsap.json", r#"{"base":"b","created_ms":1,"spare":true,"includes":[]}"#)?
         let .Some(note) = read_note(tmp.path()) else { assert false; return }
-        assert note.spare && note.allow.is_empty()
+        assert note.spare && note.allow.is_empty() && note.pattern_key.is_empty()
         assert note.copy_method == "unknown" && note.cow_supported is .None
         assert note.files_cloned_cow is .None && note.files_copied_fallback is .None
     }
@@ -548,7 +595,7 @@ test "sparse index entries, read-only forced removal and batched journal recover
         assert remove(g, "$root/work", true)?.branch_kept.is_empty() && !present("$root/work")
         let warmup = warm(g, repo, WarmAsk { count: 2, allow_fallback: true })?
         let pool = warmup.pool_dir.clone()
-        let inventory = spares_for(repo, pool, repo.head)
+        let inventory = spares_for(repo, pool, "")
         let setup = Setup.plan(.Some(repo.common.clone()), pool)?
         let live = {
             let fd = setup.start()?
