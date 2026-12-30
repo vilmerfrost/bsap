@@ -1,0 +1,156 @@
+namespace bsap
+
+priv fn venv_error() -> BsapError {
+    .BadDest { why: "incompatible --share-venv: check pyvenv.cfg, bin/python and the versioned home interpreter" }
+}
+
+priv fn python_marker(config: str) -> (str, str) fails { BsapError } {
+    let home: str = ""
+    let version: str = ""
+    for line in config.lines() {
+        let parts = line.split("=")
+        if parts.len() != 2 { continue }
+        if parts[0].trim() == "home" { home = parts[1].trim().clone() }
+        if parts[0].trim() == "version" || parts[0].trim() == "version_info" { version = parts[1].trim().clone() }
+    }
+    let numbers = version.split(".")
+    if !home.starts_with("/") || numbers.len() < 2 || numbers[0] != "3" ||
+       (std.num.parse_u64(numbers[1]) ?? 0) == 0 { fail venv_error() }
+    (home, "3.${numbers[1]}")
+}
+
+// Never execute a program supplied by the source. Compare it with the local
+// versioned interpreter, then materialize an independent binary for external links.
+priv fn interpreter(root: str) -> str needs { std.sys.Fs } fails { BsapError } {
+    let file = bsafe.pinned.read_file_safe(policy([]), root, "pyvenv.cfg", 65536) catch { _ => fail venv_error() }
+    if file.rel != "pyvenv.cfg" { fail venv_error() }
+    let config = std.text.from_utf8(file.bytes) ?? ""
+    let (home, version) = python_marker(config)?
+    let expected = std.sys.Fs.resolve("$home/python$version") catch { _ => fail venv_error() }
+    let actual = std.sys.Fs.resolve("$root/bin/python") catch { _ => fail venv_error() }
+    let installed = std.sys.Fs.lstat(actual) catch { _ => fail venv_error() }
+    if !(installed.kind is .File) || installed.mode.to_u32() & 73 == 0 { fail venv_error() }
+    for line in config.lines() {
+        let parts = line.split("=")
+        if parts.len() == 2 && parts[0].trim() == "executable" && (std.sys.Fs.resolve(parts[1].trim()) ?? "") != expected {
+            fail venv_error()
+        }
+    }
+    check_source(expected, actual)?
+    let meta = std.sys.Fs.lstat(expected) catch { _ => fail venv_error() }
+    if !(meta.kind is .File) || meta.mode.to_u32() & 73 == 0 { fail venv_error() }
+    if expected != actual {
+        if !actual.starts_with("$root/bin/") { fail venv_error() }
+        let left = bsafe.pinned.read_file_safe(policy([]), root, actual[root.len()+1..].clone(), 134217728) catch { _ => fail venv_error() }
+        let right = bsafe.pinned.read_file_safe(policy([]), std.path.parent(expected) ?? "/", std.path.file_name(expected) ?? "", 134217728) catch { _ => fail venv_error() }
+        if left.bytes != right.bytes { fail venv_error() }
+    }
+    expected
+}
+
+priv struct CacheScan { links: Vec<(str, str)>, binaries: Vec<str>, files: Vec<(str, u32)> }
+
+priv fn scan_cache(root: str, prefix: str, binary: str, rules: CopyFilter) -> CacheScan
+    needs { std.sys.Fs } fails { BsapError }
+{
+    let scan = CacheScan { links: [], binaries: [], files: [] }
+    let dirs: Vec<str> = [""]
+    while !dirs.is_empty() {
+        let part = dirs.pop() ?? ""
+        let listing = std.sys.Fs.list_lossless("$root/$part") catch { _ => fail verification_error(prefix, "cannot inspect cache") }
+        if !listing.invalid.is_empty() { fail verification_error(prefix, "invalid cache filename") }
+        for item in listing.entries {
+            let rel = "$part${item.name}"
+            let name = "$prefix/$rel"
+            if item.name == ".git" || rules.strict(name) is .Some(_) || rules.strict(rel) is .Some(_) {
+                fail .Fenced { path: name, reason: "unsafe cache entry" }
+            }
+            let path = "$root/$rel"
+            let info = std.sys.Fs.lstat(path) catch { _ => fail verification_error(name, "cache changed") }
+            match info.kind {
+                .Dir => dirs.push("$rel/"),
+                .File => {
+                    if info.nlink > 1 { fail verification_error(name, "hard-linked cache entry") }
+                    scan.files.push((name, info.mode.to_u32() & 73))
+                },
+                .Symlink => {
+                    let text = std.sys.Fs.read_link(path) catch { _ => fail verification_error(name, "cache link changed") }
+                    if !binary.is_empty() && rel.starts_with("bin/python") && (std.sys.Fs.resolve(path) ?? "") == binary {
+                        scan.binaries.push(rel.clone())
+                    } else if judge_link(root, rel, text, rules) is .Keep {
+                        scan.links.push((rel.clone(), text))
+                    } else { fail .BadDest { why: "unsafe cache link $name" } }
+                },
+                .Other => fail verification_error(name, "unsupported cache entry"),
+            }
+        }
+    }
+    scan
+}
+
+priv fn copy_interpreter(src: str, dest: str, fallback: bool, prefix: str, rel: str, mut count: CopyCount)
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs } fails { BsapError }
+{
+    let file = std.sys.Fs.open(src, .ReadNonBlockNoFollow) catch { _ => fail venv_error() }
+    defer std.sys.Fs.close_quiet(move file)
+    let info = std.sys.Fs.stat_fd(file) catch { _ => fail venv_error() }
+    if !(info.kind is .File) { fail venv_error() }
+    let native = try {
+        let dir = open_folder("$dest/bin")?
+        defer std.os.DirFd.close_quiet(move dir)
+        clone_leaf(file, dir, std.path.file_name(rel) ?? "", info.mode.to_u32(), fallback, mut std.bytes.Bytes.new())?
+    } catch { _ => fail venv_error() }
+    count.file(native, info.len)
+    count.included.push(("$prefix/$rel", info.mode.to_u32() & 73))
+}
+
+priv fn share_directory(repo: Repo, tree: str, asked: str, venv: bool, fallback: bool, mut count: CopyCount) -> str
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.tasks.Tasks } fails { BsapError }
+{
+    let absolute = asked.starts_with("/")
+    let prefix = if absolute { std.path.file_name(asked) ?? "" } else { asked.clone() }
+    check_plain("--share-cache or --share-venv", prefix)?
+    for part in prefix.split("/") { if std.text.ascii_lower_str(part) == ".git" { fail .BadDest { why: "cannot share Git metadata" } } }
+    let source = if absolute { asked.clone() } else { "${repo.top}/$prefix" }
+    let root = std.sys.Fs.resolve(source) catch { _ => fail .MissingPath { path: source.clone() } }
+    check_source(source, root)?
+    check_cache_path(source, root)?
+    let info = std.sys.Fs.lstat(root) catch { _ => fail .MissingPath { path: source.clone() } }
+    check_outside(info, tree)?
+    if root == repo.common || root.starts_with("${repo.common}/") || root == repo.top { fail .BadDest { why: "cannot share a repository or Git metadata" } }
+    let dest = "$tree/$prefix"
+    let parent = tree.clone()
+    let parts = prefix.split("/")
+    for i in 0..parts.len() - 1 {
+        parent.push("/${parts[i]}")
+        if !present(parent) { make_dirs(parent)? }
+        if !((try std.sys.Fs.lstat(parent)) is .Ok(st) && st.kind is .Dir) { fail .BadDest { why: "unsafe cache parent" } }
+    }
+    if (try std.sys.Fs.lstat(dest)) is .Ok(_) { fail .DestExists { path: prefix.clone() } }
+    let binary = if venv { interpreter(root)? } else { "" }
+    let rules = CopyRules { into_worktree: true }.prepare()
+    let scan = scan_cache(root, prefix, binary, rules)?
+    let got = try { bcow.clone_cache_isolated(root, dest)? } catch { e => fail cow_failure(e, prefix) }
+    if !got.isolated || got.files_cloned != scan.files.len() { fail verification_error(prefix, "cache changed or not isolated") }
+    if got.cow_method == "copy" && !fallback { fail .Unsupported { why: "cache requires a byte copy" } }
+    for (name, bits) in scan.files {
+        let st = std.sys.Fs.lstat("$tree/$name") catch { _ => fail verification_error(name, "cache file missing") }
+        count.file(got.cow_method != "copy", st.len)
+        count.included.push((name.clone(), bits))
+    }
+    for (rel, text) in scan.links {
+        std.sys.Fs.symlink(text, "$dest/$rel") catch { _ => fail verification_error(rel, "cannot restore internal link") }
+        count.links_created += 1
+    }
+    for rel in scan.binaries {
+        copy_interpreter(binary, dest, fallback, prefix, rel, mut count)?
+    }
+    if venv && interpreter(dest)? != binary { fail venv_error() }
+    prefix
+}
+
+test "venv markers require a local home and a Python 3 version" {
+    assert python_marker("home = /bin\nversion = 3.12.1\n")? == ("/bin", "3.12")
+    assert (try python_marker("home = /bin\nversion = 2.7")) is .Err(_)
+    assert (try python_marker("version = 3.12")) is .Err(_)
+}

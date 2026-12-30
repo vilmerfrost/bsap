@@ -1,0 +1,158 @@
+namespace bsap
+
+// One duration syntax for process timeouts, worktree lifetimes and pool retention.
+priv fn duration_ms(value: str, option: str, fallback: u64) -> u64 fails { BsapError } {
+    if value.is_empty() { return fallback }
+    let bad = BsapError.Usage { why: "$option needs a positive duration such as 500ms, 30s, 5m, 2h or 1d" }
+    for (unit, factor) in [("ms", 1u64), ("s", 1000u64), ("m", 60000u64), ("h", 3600000u64), ("d", 86400000u64)] {
+        if !value.ends_with(unit) { continue }
+        let digits = value[0..value.len() - unit.len()].clone()
+        let n = std.num.parse_u64(digits) catch { _ => fail bad.clone() }
+        if n == 0 || n > std.i64.MAX.to_u64() / 1000000 / factor { fail bad.clone() }
+        return n * factor
+    }
+    fail bad
+}
+
+@derive(std.Json, Copy)
+priv struct RunReceipt { ok: bool, exit: u8, timed_out: bool, elapsed_ms: u64 }
+
+priv fn execute_in(args: Vec<str>, child: Vec<str>) -> (RunReceipt, str)
+    needs { std.sys.Fs, std.sys.Process } fails { BsapError }
+{
+    let a = Args.parse(args, ["--timeout"], ["--json", "--handle"])?
+    let usage = "run <dest> [--timeout DUR] [--json] -- <cmd> [args...]"
+    a.expect(1, usage)?
+    if child.is_empty() || child[0].is_empty() { fail .Usage { why: "usage: bsap $usage" } }
+    let cmd = std.sys.command(child[0])
+    cmd.args = child.slice(1, child.len())
+    cmd.timeout_ns = duration_ms(a.one("--timeout")?, "--timeout", 0)? * 1000000
+    cmd.cwd = std.sys.Fs.resolve(a.words[0]) catch { _ => fail .MissingPath { path: a.words[0].clone() } }
+    if !((try std.sys.Fs.stat(cmd.cwd)) is .Ok(info) && info.kind is .Dir) {
+        fail .BadDest { why: "run needs an existing directory" }
+    }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let start = std.perf.now_ns()
+    let (exit, timed_out) = match try std.sys.Process.run_status(cmd) {
+        .Err(std.sys.IoError { kind: .TimedOut, .. }) => (124u8, true),
+        .Err(std.sys.IoError { path, kind }) => fail io_failure("start", path, kind),
+        .Ok(result) => {
+            let code = match result.status { .Code { code } => code, .Signal { number } => 128u8 + number, .Unknown => 1u8 }
+            (if result.timed_out { 124u8 } else { code }, result.timed_out)
+        },
+    }
+    (RunReceipt { ok: exit == 0, exit, timed_out, elapsed_ms: ms_since(start) }, cmd.cwd)
+}
+
+priv fn run_child(raw: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let split = 1u64
+    while split < raw.len() && raw[split] != "--" { split += 1 }
+    let args = raw.slice(0, split)
+    let child = raw.slice(std.num.min(split + 1, raw.len()), raw.len())
+    let (receipt, dir) = match try execute_in(args.slice(1, split), child) {
+        .Err(e) => return report_error(args, e)?,
+        .Ok(pair) => pair,
+    }
+    if args.contains("--handle") || args.contains("--json") {
+        let data = std.json.encode(receipt)
+        let line = if args.contains("--handle") { envelope("run", dir, data, receipt.ok) } else { data }
+        std.sys.Stdio.write_out("$line\n")?
+    }
+    receipt.exit
+}
+
+priv fn protected_branch(name: str) -> bool {
+    name.is_empty() || name == "main" || name == "master" || name == "HEAD"
+}
+
+priv fn delete_checkout(g: Git, path: str, force: bool) -> RemoveReport
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { BsapError }
+{
+    let repo = Repo.open(g, path)?
+    let lock = lock_branches(repo)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let rows = primary_rows(g, repo)?
+    let branch = (g.ask(repo.top, ["symbolic-ref", "-q", "--no-recurse", "HEAD"])? ?? "").trim().clone()
+    if !branch.starts_with("refs/heads/") || protected_branch(branch[11..].clone()) {
+        fail .BadDest { why: "refusing to delete a protected branch or detached HEAD" }
+    }
+    let name = branch[11..].clone()
+    let refuse = BsapError.BranchTaken { branch: name.clone(), why: "is not uniquely checked out here" }
+    let owned = false
+    for row in rows {
+        if row.branch != name { continue }
+        if owned || row.kind != "worktree" || row.path != repo.top || row.head != repo.head { fail refuse.clone() }
+        owned = true
+    }
+    if !owned || g.ask(repo.top, ["symbolic-ref", "-q", branch.clone()])? is .Some(_) { fail refuse.clone() }
+    if !force && (rows[0].head.is_empty() || g.ask(repo.top, ["merge-base", "--is-ancestor", repo.head.clone(), rows[0].head.clone()])? is .None) {
+        fail .BadDest { why: "branch $name is not merged into the primary HEAD" }
+    }
+    let result = remove(g, path, force)?
+    for row in worktree_rows(g, repo.common)? { if row.branch == name { fail refuse.clone() } }
+    // A concurrent commit must survive even a forced removal.
+    let _ = g.run(repo.common, ["update-ref", "--no-deref", "-d", branch, repo.head.clone()])?
+    result.branch_kept = ""
+    result.branch_deleted = name
+    result
+}
+
+priv fn expiry(folder: str, now: u64, mut row: WorktreeRow) needs { std.sys.Fs } {
+    if row.kind != "worktree" || !row.managed { return }
+    if !((try std.sys.Fs.lstat("$folder/bsap.json")) is .Ok(info) && info.kind is .File && info.nlink == 1) { return }
+    let pointer = std.sys.Fs.read_text("$folder/gitdir") ?? ""
+    if pointer.trim() != "${row.path}/.git" { return }
+    let .Some(note) = read_note(folder) else { return }
+    let .Some(end) = note.expires_epoch_ms else { return }
+    if note.spare || note.created_epoch_ms != note.created_ms || end <= note.created_ms { return }
+    row.ttl_remaining = .Some(end.saturating_sub(now))
+    row.expired = end <= now
+}
+
+@derive(std.Json)
+priv struct PruneReport { ok: bool, dry_run: bool, candidates: Vec<str>, removed: Vec<str> }
+
+priv fn prune_expired(g: Git, rest: Vec<str>) -> (str, str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc } fails { BsapError }
+{
+    let a = Args.parse(rest, [], ["--dry-run", "--force", "--json"])?
+    if !a.words.is_empty() { a.expect(1, "prune-expired [repo] [--dry-run] [--force]")? }
+    let repo = Repo.open(g, if a.words.is_empty() { "." } else { a.words[0] })?
+    let r = PruneReport { ok: true, dry_run: a.has("--dry-run"), candidates: [], removed: [] }
+    let now = wall_ms()
+    for row in move primary_rows(g, repo)? {
+        checkout_state(repo, mut row, now)
+        if !row.expired || row.stale || row.locked || row.canonical_path != row.path { continue }
+        r.candidates.push(row.path.clone())
+    }
+    if !r.dry_run {
+        let lock = lock_branches(repo)?
+        defer std.sys.Fs.Lock.release(move lock)
+        for path in r.candidates {
+            let current = Repo.open(g, path)?
+            if current.common != repo.common || current.top != path { fail .BadDest { why: "worktree changed before pruning" } }
+            let candidate = WorktreeRow { path: path.clone(), kind: "worktree", head: "", branch: "", managed: false, locked: false, missing: false }
+            checkout_state(repo, mut candidate, now)
+            if !candidate.expired { fail .BadDest { why: "expiry changed before pruning" } }
+            if !a.has("--force") && !g.run(path, ["-c", "core.fileMode=true", "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none"])?.is_empty() {
+                fail .BadDest { why: "dirty expired worktree $path (use --force to discard changes)" }
+            }
+            let _ = remove(g, path, a.has("--force"))?
+            r.removed.push(path.clone())
+        }
+    }
+    let verb = if r.dry_run { "would remove" } else { "removed" }
+    (std.json.encode(r), "$verb ${r.candidates.len()} expired worktrees\n${std.text.join(r.candidates, "\n")}")
+}
+
+test "durations reject overflow and require units" {
+    assert duration_ms("2h", "--ttl", 0)? == 7200000
+    assert duration_ms("5ms", "--timeout", 0)? == 5
+    for bad in ["0s", "5", "-1d", "18446744073709551615h"] { assert (try duration_ms(bad, "--ttl", 0)) is .Err(_) }
+}
+
+test "protected branch names match whole names" {
+    for name in ["main", "master", "HEAD", ""] { assert protected_branch(name) }
+    assert !protected_branch("topic/main")
+}

@@ -9,6 +9,10 @@ pub struct CreateAsk {
     pub branch: str = "",
     pub parents: bool = false,
     pub progress: bool = false,
+    pub ttl_ms: u64 = 0,
+    pub from_pool: bool = false,
+    pub caches: Vec<str> = [],
+    pub venv: str = "",
     /// Empty for HEAD.
     pub from: str = "",
     pub includes: Vec<str> = [],
@@ -26,6 +30,8 @@ pub struct RootIdentity { pub source: str, pub destination: str }
 @derive(std.Json)
 pub struct CreateReport {
     pub root_identity: RootIdentity,
+    pub pool_hit: bool = false,
+    pub shared: Vec<str> = [],
     pub copy_mode: str,
     pub cow_saved_bytes: u64,
     pub files_verified: u64,
@@ -148,10 +154,11 @@ priv struct TreePlan {
     filtered: u64,
 }
 
-priv fn plan_tree(g: Git, repo: Repo, tree: str, rules: CopyFilter, patterns: Vec<str>) -> TreePlan needs { std.sys.Process } fails { BsapError } {
-    let wanted = index_entries(g, tree)?
+priv fn plan_tree(g: Git, repo: Repo, tree: str, rules: CopyFilter, patterns: Vec<str>, wanted: Vec<Tracked>, pooled: bool) -> TreePlan needs { std.sys.Process } fails { BsapError } {
     let have = Map.new<str, str>()
-    for entry in index_entries(g, repo.top)? { have.insert(entry.path.clone(), "${entry.mode} ${entry.oid}") }
+    if !pooled {
+        for entry in index_entries(g, repo.top)? { have.insert(entry.path.clone(), "${entry.mode} ${entry.oid}") }
+    }
     let filtered = filtered_paths(g, tree, wanted)?
     let plan = TreePlan { clone: [], secrets: [], submodules: Set.new<str>(), filtered: filtered.len() }
     for entry in wanted {
@@ -165,7 +172,8 @@ priv fn plan_tree(g: Git, repo: Repo, tree: str, rules: CopyFilter, patterns: Ve
             continue
         }
         if !entry.mode.starts_with("100") || filtered.contains(entry.path) { continue }
-        if have.get_view(entry.path) is .Some(same) && same == "${entry.mode} ${entry.oid}" { plan.clone.push(entry.clone()) }
+        if pooled { plan.clone.push(entry.clone()) }
+        else if have.get_view(entry.path) is .Some(same) && same == "${entry.mode} ${entry.oid}" { plan.clone.push(entry.clone()) }
     }
     plan
 }
@@ -306,11 +314,14 @@ priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Set
     let _ = g.run(tree, ["-c", "index.version=2", "-c", "core.splitIndex=false", "read-tree", base.clone()])?
     let sparse_text = g.ask(tree, ["config", "--type=bool", "--get", "core.sparseCheckout"])? ?? ""
     let sparse = sparse_text.trim() == "true"
-    let plan = plan_tree(g, repo, tree, rules, patterns)?
+    let pooled: Option<bcow.AcquireReceipt> = if ask.from_pool { acquire_snapshot(repo, setup, base, patterns, ask.allow_fallback)? } else { .None }
+    let hit = pooled.is_some()
+    let wanted = index_entries(g, tree)?
+    let plan = plan_tree(g, repo, tree, rules, patterns, wanted, hit)?
     let count = CopyCount {}
     if sparse { restrict_sparse(g, tree, mut plan) }
     if ask.progress { std.sys.Stdio.eprintln("bsap: cloning ${plan.clone.len()} tracked candidates") }
-    let cloned = clone_tracked(repo, tree, plan, rules)?
+    let cloned = match pooled { .Some(got) => pool_files(got, tree, plan)?, .None => clone_tracked(repo, tree, plan, rules)? }
     g.step("cloned")
     let paths = [file.path.clone() for file in plan.clone]
     seed_index(folder, paths, [one.seed for one in cloned])?
@@ -338,13 +349,20 @@ priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Set
         }
         copy_fenced(repo.top, path, tree, rules, mut count)?
     }
+    let shared: Vec<str> = []
+    for path in ask.caches { shared.push(share_directory(repo, tree, path, false, ask.allow_fallback, mut count)?) }
+    if !ask.venv.is_empty() { shared.push(share_directory(repo, tree, ask.venv, true, ask.allow_fallback, mut count)?) }
     if ask.progress { std.sys.Stdio.eprintln("bsap: verifying file count and executable modes") }
-    let verified = verify_files(tree, index_entries(g, tree)?, count.included)?
+    // Only sparse reapply and skip-worktree edits change the visible index set.
+    let final_entries = if sparse || !plan.secrets.is_empty() { index_entries(g, tree)? } else { move wanted }
+    let verified = verify_files(tree, final_entries, count.included)?
     let warnings = warnings_for(plan, count)
     // Persist only final counts, after Git's refresh and sparse reapply. Recovery
     // needs this note before publication, never during the private build.
+    let created = wall_ms()
     write_note(folder, Note {
-        base: base.clone(), created_ms: wall_ms(), spare: ask.spare, includes: ask.includes.clone(), allow: ask.allow.clone(),
+        created_epoch_ms: created, expires_epoch_ms: if ask.ttl_ms == 0 { .None } else { .Some(created + ask.ttl_ms) },
+        base: base.clone(), created_ms: created, spare: ask.spare, includes: ask.includes.clone(), allow: ask.allow.clone(),
         pattern_key: pattern_key(patterns),
         copy_method: count.method(), cow_supported: .Some(native), files_cloned_cow: .Some(count.files_cloned_cow),
         files_copied_fallback: .Some(count.files_copied_fallback),
@@ -354,6 +372,7 @@ priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Set
         "mixed" => "mixed", _ => "none",
     }
     let report = CreateReport {
+        pool_hit: hit, shared,
         root_identity: RootIdentity { source: repo.top.clone(), destination: to.clone() },
         files_verified: verified, file_count_matched: true, executable_modes_matched: true,
         cow_saved_bytes: count.cow_saved_bytes, copy_mode: mode,
@@ -442,7 +461,7 @@ priv fn create_with_patterns(g: Git, repo: Repo, ask: CreateAsk, patterns: Vec<s
 }
 
 @derive(std.Json)
-pub struct RemoveReport { pub ok: bool, pub removed: str, pub branch_kept: str, pub elapsed_ms: u64 }
+pub struct RemoveReport { pub ok: bool, pub removed: str, pub branch_kept: str, pub branch_deleted: str = "", pub elapsed_ms: u64 }
 
 /// Removes a linked worktree and keeps its branch. git refuses one with changes unless `force` is set.
 pub fn remove(g: Git, path: str, force: bool) -> RemoveReport
@@ -483,7 +502,7 @@ priv fn primary_rows(g: Git, repo: Repo) -> Vec<WorktreeRow> needs { std.sys.Pro
     rows
 }
 
-priv fn checkout_state(repo: Repo, mut row: WorktreeRow) needs { std.sys.Fs } {
+priv fn checkout_state(repo: Repo, mut row: WorktreeRow, now: u64) needs { std.sys.Fs } {
     row.is_main = row.kind == "main"
     row.is_locked = row.locked
     row.canonical_path = std.sys.Fs.resolve(row.path) ?? row.path.clone()
@@ -491,7 +510,7 @@ priv fn checkout_state(repo: Repo, mut row: WorktreeRow) needs { std.sys.Fs } {
         row.mtime_ts = .Some(info.modified.ns / 1_000_000_000)
         if !row.is_main {
             if git_folder(repo.common, row.path) is .Some(folder) {
-                if row.kind != "spare" { row.managed = present("$folder/bsap.json") }
+                if row.kind != "spare" { row.managed = present("$folder/bsap.json"); expiry(folder, now, mut row) }
             } else { row.stale = true }
         }
     } else { row.missing = true; row.stale = true }
@@ -513,10 +532,11 @@ priv fn mark_merged(g: Git, repo: Repo, head: str, mut rows: Vec<WorktreeRow>) n
 }
 
 /// All worktrees, without the CLI's filters.
-pub fn list(g: Git, repo: Repo) -> Vec<WorktreeRow> needs { std.sys.Fs, std.sys.Process } fails { BsapError } {
+pub fn list(g: Git, repo: Repo) -> Vec<WorktreeRow> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BsapError } {
     let rows = primary_rows(g, repo)?
     let head = if rows.is_empty() { repo.head.clone() } else { rows[0].head.clone() }
     mark_merged(g, repo, head, mut rows)?
-    for i in 0..rows.len() { checkout_state(repo, mut rows[i]) }
+    let now = wall_ms()
+    for i in 0..rows.len() { checkout_state(repo, mut rows[i], now) }
     rows
 }

@@ -1,0 +1,118 @@
+namespace bsap
+
+@derive(std.Json, Copy)
+priv struct Retention { ttl_ms: u64 = 86400000, max_slots: u64 = 4 }
+
+priv fn retention(repo: Repo) -> Retention needs { std.sys.Fs } fails { BsapError } {
+    let path = "${default_pool(repo.common)}/snapshots.json"
+    if !present(path) { return Retention {} }
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    std.json.decode<Retention>(raw) catch { _ => fail verification_error(path, "invalid snapshot retention") }
+}
+
+priv fn snapshot_spec(repo: Repo, policy: Retention) -> bcow.PoolSpec {
+    bcow.PoolSpec {
+        pool_root: "${default_pool(repo.common)}/.snapshots", cache_key: "checkout",
+        ttl_ms: policy.ttl_ms, max_entries: policy.max_slots,
+    }
+}
+
+priv fn fingerprint(base: str, patterns: Vec<str>) -> str {
+    bsafe.handle.tree_fingerprint([VERSION, base.clone(), pattern_key(patterns)])
+}
+
+priv fn snapshot_health(repo: Repo) -> bcow.PoolStats
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { BsapError }
+{
+    let spec = snapshot_spec(repo, retention(repo)?)
+    try { bcow.inspect_pool(spec, wall_ms())? } catch { e => fail cow_failure(e, spec.pool_root) }
+}
+
+// Seed only the checked commit in private staging. Neither the source working
+// copy nor a Git pointer belongs in a reusable slot.
+priv fn seed_snapshot(g: Git, repo: Repo, spec: bcow.PoolSpec, fallback: bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bcow.CowSys } fails { BsapError }
+{
+    let patterns = repo_patterns(repo.top)?
+    let common = Option.Some(repo.common.clone())
+    let setup = Setup.plan(common, default_pool(repo.common))?
+    let fd = setup.start()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let result = try {
+        let ask = CreateAsk { dest: "snapshot", allow_fallback: fallback }
+        let rules = CopyRules { into_worktree: true, allow_fallback: fallback }.prepare()
+        let built = build(g, repo, ask, "snapshot", repo.head, setup, rules, patterns)?
+        let pointer = "${built.tree}/.git"
+        std.sys.Fs.remove(pointer) catch { std.sys.IoError { path, kind } => fail io_failure("detach", path, kind) }
+        let _ = try { bcow.seed_slot(spec, built.tree, fingerprint(repo.head, patterns), wall_ms())? }
+            catch { e => fail cow_failure(e, spec.pool_root) }
+    }
+    setup.settle(common, mut Swept { setups_removed: 0, worktrees_finished: 0 })?
+    result?
+}
+
+@derive(std.Json)
+priv struct SnapshotReport { ok: bool, head: str, retention: Retention, snapshots: bcow.PoolStats, elapsed_ms: u64 }
+
+priv fn manage_snapshots(g: Git, seed: bool, tail: Vec<str>) -> (str, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bcow.CowSys } fails { BsapError }
+{
+    let start = std.perf.now_ns()
+    let a = Args.parse(tail, ["--ttl", "--max-slots"], if seed { ["--allow-fallback", "--json"] } else { ["--json"] })?
+    if !a.words.is_empty() { a.expect(1, "pool seed|prune [repo] [--ttl DUR] [--max-slots N]")? }
+    let repo = Repo.open(g, if a.words.is_empty() { "." } else { a.words[0] })?
+    let pool = pool_folder(repo, "")?
+    let lock = lock_pool(pool, "snapshots")?
+    defer std.sys.Fs.Lock.release(move lock)
+    let policy = retention(repo)?
+    policy.ttl_ms = duration_ms(a.one("--ttl")?, "--ttl", policy.ttl_ms)?
+    policy.max_slots = a.number("--max-slots", policy.max_slots)?
+    if policy.max_slots == 0 || policy.max_slots > 1000 { fail .Usage { why: "--max-slots needs 1 to 1000" } }
+    let spec = snapshot_spec(repo, policy)
+    if seed { seed_snapshot(g, repo, spec, a.has("--allow-fallback"))? }
+    put_text("$pool/snapshots.json", std.json.encode(policy))?
+    let stats = try { bcow.prune_pool(spec, wall_ms())? } catch { e => fail cow_failure(e, spec.pool_root) }
+    let r = SnapshotReport { ok: true, head: repo.head.clone(), retention: policy, snapshots: stats, elapsed_ms: ms_since(start) }
+    (std.json.encode(r), "${stats.valid_slots} snapshots, ${stats.pruned_slots} pruned in ${r.elapsed_ms} ms")
+}
+
+// A miss clones an empty private folder. The normal fenced checkout supplies
+// the fallback. Never hand a repository root to an unfiltered recursive copy.
+priv fn acquire_snapshot(repo: Repo, setup: Setup, base: str, patterns: Vec<str>, fallback: bool)
+    -> Option<bcow.AcquireReceipt> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, bcow.CowSys } fails { BsapError }
+{
+    let spec = snapshot_spec(repo, retention(repo)?)
+    if !present(spec.pool_root) { return .None }
+    let staging = "${setup.dir}/.pool-${setup.id}"
+    make_dirs("$staging/empty")?
+    let got = try { bcow.acquire_checkout(spec, fingerprint(base, patterns), "$staging/files", "$staging/empty", wall_ms())? }
+        catch { e => fail cow_failure(e, spec.pool_root) }
+    if !got.hit_pool || !got.isolated || (got.cow_method == "copy" && !fallback) { return .None }
+    .Some(got)
+}
+
+priv fn pool_files(got: bcow.AcquireReceipt, tree: str, plan: TreePlan) -> Vec<TrackedClone>
+    needs { std.sys.Fs, std.os.Libc } fails { BsapError }
+{
+    let result: Vec<TrackedClone> = []
+    // bcow verified the isolated tree contains only directories and regular
+    // files. Move only index-approved paths. Git refreshes changed blobs.
+    for file in plan.clone {
+        let source = "${got.dest_path}/${file.path}"
+        if (try std.sys.Fs.lstat(source)) is .Ok(info) && info.kind is .File {
+            let path = "$tree/${file.path}"
+            make_dirs(std.path.parent(path) ?? "/")?
+            publish(source, path)?
+            let outcome = Outcome.Done { native: got.cow_method != "copy", size: info.len }
+            result.push(TrackedClone { outcome, seed: seed_for(path, file.oid) })
+        } else {
+            result.push(TrackedClone { outcome: .Moved { why: "not in snapshot" }, seed: .None })
+        }
+    }
+    result
+}
+
+test "snapshot fingerprint binds the selected commit and parsed exceptions" {
+    assert fingerprint("aa", []) != fingerprint("bb", [])
+    assert fingerprint("aa", []) != fingerprint("aa", ["config"])
+}

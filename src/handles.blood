@@ -1,0 +1,53 @@
+namespace bsap
+
+priv fn field_text(data: str, name: str) -> str {
+    let c = std.json.Cursor.new(data)
+    let value: Option<str> = try { c.field(name)?.as_str()? }
+    value ?? ""
+}
+
+priv fn envelope(command: str, directory: str, data: str, ok: bool) -> str needs { std.sys.Clock } {
+    let source: Option<str> = try { std.json.Cursor.new(data).field("root_identity")?.field("source")?.as_str()? }
+    let scope = source ?? directory.clone()
+    for name in ["repo", "directory", "pool_dir", "removed", "dest"] {
+        let path = field_text(data, name)
+        if !path.is_empty() { scope = path; break }
+    }
+    let head = field_text(data, "head")
+    let base = if head.is_empty() { field_text(data, "base") } else { head }
+    let now = wall_ms()
+    let digest = bsafe.handle.tree_fingerprint([data.clone()])
+    let payload = if command == "run" && field_text(data, "error").is_empty() { data.clone() }
+        else if !ok { std.json.encode(error_payload(data, digest)) }
+        else { "{\"result_hash\":\"$digest\"}" }
+    let handle = bsafe.handle.HandleEnvelope {
+        kind: .Prep, handle_id: "bsap-$now-${short_id(digest)}",
+        repo_hash: bsafe.handle.scope_hash([scope]),
+        tree_hash: if base.is_empty() { digest.clone() } else { base },
+        created_epoch_ms: now, ok, summary: "bsap $command",
+        payload_json: payload,
+    }
+    bsafe.handle.encode_envelope(handle) ?? "{\"ok\":false,\"error\":\"handle_encoding\"}"
+}
+
+@derive(std.Json)
+priv struct FailedHandle { error: str, exit: u64, result_hash: str }
+
+priv fn error_payload(data: str, digest: str) -> FailedHandle {
+    let code: Option<u64> = try { std.json.Cursor.new(data).field("exit")?.as_u64()? }
+    FailedHandle { error: field_text(data, "error"), exit: code ?? 1, result_hash: digest.clone() }
+}
+
+priv fn handle_args(raw: Vec<str>) -> (Vec<str>, bool) fails { BsapError } {
+    let handle = false
+    let literal = false
+    let args: Vec<str> = []
+    for arg in raw {
+        if arg == "--" { literal = true }
+        if !literal && arg == "--handle" {
+            if handle { fail .Usage { why: "repeated --handle" } }
+            handle = true
+        } else { args.push(arg.clone()) }
+    }
+    (args, handle)
+}

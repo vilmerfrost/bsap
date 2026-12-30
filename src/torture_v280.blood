@@ -1,0 +1,106 @@
+namespace bsap
+
+priv fn check_run(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
+    let dir = lab.sample("run here", 1)?
+    let run = lab.start(lab.command(["run", dir.clone(), "--", "sh", "-c", "pwd; echo detail >&2; exit 37", "--json"], ""))?
+    need(run.status == (std.sys.Exit.Code { code: 37 }) && run.out == "$dir\n" && run.err == "detail\n", "child output, cwd or exit status changed")?
+    let missing = lab.start(lab.command(["run", "$dir/missing", "--", "true"], ""))?
+    need(missing.status != (std.sys.Exit.Code { code: 0 }), "missing directory accepted")?
+    let timeout = lab.start(lab.command(["run", dir.clone(), "--timeout", "20ms", "--json", "--", "sleep", "2"], ""))?
+    need(timeout.status == (std.sys.Exit.Code { code: 124 }) && read_json<RunReceipt>(timeout.out)?.timed_out, "timeout lost")?
+    let handle = lab.start(lab.command(["run", dir, "--handle", "--", "true"], ""))?
+    need((try bsafe.handle.decode_envelope(handle.out.trim())) is .Ok(_), "bad run handle")?
+    "child exit 37, exact streams, timeout 124 and missing path"
+}
+
+priv fn check_expiry(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
+    let repo = lab.sample("ttl", 1)?
+    let temp = "${lab.root}/expired"
+    let plain = "${lab.root}/plain"
+    let live = "${lab.root}/live"
+    let _ = lab.bsap(["create", repo.clone(), temp.clone(), "--ttl", "1ms", "--allow-fallback"], 0)?
+    let _ = lab.bsap(["create", repo.clone(), plain.clone(), "--allow-fallback"], 0)?
+    let _ = lab.bsap(["create", repo.clone(), live.clone(), "--ttl", "2h", "--allow-fallback"], 0)?
+    let listed = read_json<ListReport>(lab.bsap(["list", repo.clone(), "--expired-only"], 0)?)?
+    need(listed.total == 1 && listed.worktrees[0].path == temp && listed.worktrees[0].ttl_remaining == .Some(0), "wrong expired set")?
+    let preview = read_json<PruneReport>(lab.bsap(["prune-expired", repo.clone(), "--dry-run"], 0)?)?
+    need(preview.candidates == [temp.clone()] && preview.removed.is_empty() && present(temp), "dry run changed worktrees")?
+    put("$temp/untracked", "important")?
+    let _ = lab.bsap(["prune-expired", repo.clone()], 4)?
+    need(present("$temp/untracked"), "dirty temporary worktree removed")?
+    let health = read_json<DoctorReport>(lab.bsap(["doctor", repo.clone()], 0)?)?
+    need(health.expired_worktrees == 1, "doctor did not find expired checkout")?
+    let removed = read_json<PruneReport>(lab.bsap(["prune-expired", repo.clone(), "--force"], 0)?)?
+    need(removed.removed == [temp.clone()] && !present(temp) && present(plain) && present(live) && present(repo), "unsafe expiry prune")?
+    let _ = lab.bsap(["create", repo.clone(), temp.clone(), "--ttl", "1ms", "--allow-fallback"], 0)?
+    let _ = lab.bsap(["prune-expired", repo.clone()], 0)?
+    need(!present(temp), "clean checkout survived expiry")?
+    move_to(plain, "${lab.root}/moved")?
+    need(read_json<DoctorReport>(lab.bsap(["doctor", repo], 0)?)?.stale_registrations == 1, "doctor missed stale registration")?
+    "dry run, dirty refusal, forced and clean expiry, main and live trees preserved"
+}
+
+priv fn check_deletion(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
+    let repo = lab.sample("branches", 2)?
+    let tree = "${lab.root}/branch"
+    let _ = lab.bsap(["create", repo.clone(), tree.clone(), "--branch", "done", "--allow-fallback"], 0)?
+    let removed = read_json<RemoveReport>(lab.bsap(["remove", tree.clone(), "--delete-branch"], 0)?)?
+    need(removed.branch_deleted == "done" && lab.g(repo, ["branch", "--list", "done"])?.is_empty(), "merged branch survived")?
+    let _ = lab.bsap(["create", repo.clone(), tree.clone(), "--branch", "pending", "--allow-fallback"], 0)?
+    put("$tree/new", "pending")?
+    lab.commit(tree)?
+    let _ = lab.bsap(["remove", tree.clone(), "--delete-branch"], 4)?
+    need(present("$tree/new"), "unmerged refusal removed checkout")?
+    let _ = lab.bsap(["remove", tree.clone(), "--force", "--delete-branch"], 0)?
+    need(lab.g(repo, ["branch", "--list", "pending"])?.is_empty(), "forced branch deletion failed")?
+    let _ = lab.g(repo, ["worktree", "add", "--force", tree.clone(), "main"])?
+    let _ = lab.bsap(["remove", tree.clone(), "--delete-branch", "--force"], 4)?
+    need(present(tree) && present(repo), "protected branch removed")?
+    let _ = lab.g(repo, ["switch", "-c", "shared"])?
+    let _ = lab.g(tree, ["switch", "--ignore-other-worktrees", "shared"])?
+    let _ = lab.bsap(["remove", tree.clone(), "--delete-branch", "--force"], 4)?
+    need(present(tree), "branch in another checkout removed")?
+    "merged deleted, unmerged force only, protected and multiply checked out refused"
+}
+
+priv fn check_snapshots(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
+    let repo = lab.sample("snapshots", 8)?
+    let first = "${lab.root}/first"
+    let second = "${lab.root}/second"
+    let home = "${lab.root}/runtime"
+    put("$home/python3.12", "executable")?
+    let _ = lab.tool("chmod", ["755", "$home/python3.12"])?
+    put("$repo/target/cache", "original")?
+    put("$repo/.venv/pyvenv.cfg", "home = $home\nversion = 3.12.1\n")?
+    put("$repo/.venv/lib/value", "original")?
+    folder("$repo/.venv/bin")?
+    link("$home/python3.12", "$repo/.venv/bin/python")?
+    let start = std.perf.now_ns()
+    let cold = read_json<CreateReport>(lab.bsap(["create", repo.clone(), first.clone(), "--from-pool",
+        "--share-cache", "target", "--share-venv", "$repo/.venv", "--allow-fallback"], 0)?)?
+    let cold_ms = ms_since(start)
+    need(!cold.pool_hit && cold.shared.len() == 2, "cold miss or shared directories missing")?
+    let seed = read_json<SnapshotReport>(lab.bsap(["pool", "seed", repo.clone(), "--max-slots", "1", "--allow-fallback"], 0)?)?
+    need(seed.snapshots.valid_slots == 1, "no snapshot seeded")?
+    let status_report = read_json<StatusReport>(lab.bsap(["pool", "status", repo.clone()], 0)?)?
+    need(status_report.snapshots is .Some(stats) && stats.valid_slots == 1, "missing snapshot health")?
+    let warm_start = std.perf.now_ns()
+    let warm = read_json<CreateReport>(lab.bsap(["create", repo.clone(), second.clone(), "--from-pool",
+        "--share-cache", "$repo/target", "--share-venv", ".venv", "--allow-fallback"], 0)?)?
+    let warm_ms = ms_since(warm_start)
+    need(warm.pool_hit && warm.shared.len() == 2, "snapshot missed")?
+    for path in ["target/cache", ".venv/lib/value", ".venv/bin/python", "src/part0/file0.txt"] {
+        let before = get("$repo/$path")?
+        scribble("$second/$path", "X")?
+        need(get("$second/$path")? != before && get("$repo/$path")? == before && get("$first/$path")? == before, "write leaked from $path")?
+    }
+    put("$repo/.venv/pyvenv.cfg", "home = $home\nversion = 3.11.0\n")?
+    let _ = lab.bsap(["create", repo.clone(), "${lab.root}/bad", "--share-venv", ".venv", "--allow-fallback"], 4)?
+    need(!present("${lab.root}/bad"), "incompatible venv published")?
+    let _ = lab.g(repo, ["commit", "--allow-empty", "-q", "-m", "different base"])?
+    let changed = read_json<CreateReport>(lab.bsap(["create", repo.clone(), "${lab.root}/changed", "--from-pool", "--allow-fallback"], 0)?)?
+    need(!changed.pool_hit, "snapshot matched a different commit")?
+    let pruned = read_json<SnapshotReport>(lab.bsap(["pool", "prune", repo, "--ttl", "1ms"], 0)?)?
+    need(pruned.snapshots.pruned_slots == 1, "expired snapshot survived")?
+    "cold=${cold_ms}ms warm=${warm_ms}ms seed=${seed.elapsed_ms}ms, four in-place writes isolated"
+}

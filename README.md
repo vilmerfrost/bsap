@@ -1,4 +1,4 @@
-# bsap v2.7.0
+# bsap v2.8.0
 
 ## Quick start for agents
 
@@ -16,7 +16,7 @@ JSON includes the primary `repo` path and `head` commit even for an empty select
 Use `bsap list --active-only --branch 'lane/*' --locked --compact` for one line per live locked checkout.
 Use `--unlocked` for the other lock state. `--lane red` selects `red`, `lane/red` and branches under `lane/red/`.
 Git lock state and liveness are independent. A missing, prunable or invalid linked checkout is stale even when locked.
-JSON counts `total` after the branch, lane, lock, kind, search, stale and merge filters. Then `--active-only` removes
+JSON counts `total` after the branch, lane, lock, kind, search, expiry, stale and merge filters. Then `--active-only` removes
 `skipped_stale` entries. The limit removes `coverage.omitted` more. The rest are `shown` (also `count`).
 `coverage.scanned` counts all Git rows. `coverage.excluded` counts all filter exclusions.
 Rows include `path`, `canonical_path`, `branch`, `head`, `is_main`, `is_locked`, `is_prunable`, `is_active`
@@ -63,7 +63,7 @@ bsap clone fixtures /tmp/run-1/fixtures
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.3.0](https://github.com/vilmerfrost/btelemetry/tree/7413c5be3e5b10a1e6b2d0ff9198384b9e3df95c).
+The CLI uses [btelemetry 0.4.0](https://github.com/vilmerfrost/btelemetry/tree/550f76d80d85b262344aac10eccbf5ebeb0be5d8).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each invocation logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
@@ -85,24 +85,75 @@ See [Dependencies](#dependencies).
 blood pkg fetch && blood build --release -o ./bsap
 ```
 
+## Temporary worktrees
+
+```sh
+bsap create . ../trial --branch trial --ttl 2h
+bsap run ../trial --timeout 5m -- blood check
+bsap list . --expired-only --json
+bsap prune-expired . --dry-run
+bsap prune-expired .
+```
+
+Durations use a positive integer followed by `ms`, `s`, `m`, `h` or `d`.
+`run` passes arguments after `--` directly to the child. Both streams are inherited.
+A timeout exits 124. With `--json`, a receipt follows any child stdout. Use a quiet command for a single JSON record.
+Use `--handle` on worktree, pool, clone and doctor commands for a compact bsafe envelope.
+
+A TTL stores `created_epoch_ms` and `expires_epoch_ms` in the worktree registration's `bsap.json`.
+List reports `ttl_remaining` in milliseconds (null without a TTL) and `expired`.
+Pruning is explicit. It skips locked, missing, permanent and main checkouts. Changes, including ignored files,
+stop removal unless you use `--force`. Pruning keeps the branch.
+`remove --delete-branch` requires the local tip to be reachable from the primary HEAD.
+`--force` permits discarding changes and unmerged commits. It never authorizes deleting main, master,
+a detached HEAD or a branch in another checkout. A moved tip survives.
+
+## Reusable snapshots and shared directories
+
+```sh
+bsap pool seed . --ttl 1d --max-slots 4
+bsap pool status . --json
+bsap create . ../build --from-pool --share-cache target --share-venv .venv
+bsap pool prune .
+```
+
+Seed builds a checked snapshot from HEAD under the common Git directory. The retention settings apply to
+the repository's snapshot pool and persist across calls. Defaults are one day and four slots.
+Seed and prune discard expired, damaged and excess slots. Status reports snapshot counts across commits.
+The optional spare `--pool-dir` only changes the spare directory.
+`--from-pool` matches the selected commit and parsed rules, then checks the files against Git.
+A miss uses normal creation. JSON reports `pool_hit` and the installed `shared` directories.
+
+Repeat `--share-cache DIR` for build outputs such as `target`, `.blood` and `node_modules`.
+Relative paths start at the repository root and keep their layout. Absolute paths use the last component
+in the checkout. Use fresh destinations and quiet sources. Fenced entries, hard links and escaping cache links
+are refused. Regular files get isolated copies. Use `--allow-fallback` for volumes without native CoW.
+`--share-venv DIR` checks the Python 3 version in `pyvenv.cfg` against the versioned interpreter in its
+`home` directory and compares `bin/python` with that binary. An `executable` marker must resolve to the same interpreter. External interpreter links become private copies.
+Use the checkout's `bin/python` directly. Activation scripts and entry points can still contain absolute source paths.
+
 ## Commands
 
 Every command takes `--json`. An unknown option is an error.
 
 | Command | What it does |
 |---|---|
-| `create <repo> <dest> [--parents] [--progress] [--branch NAME] [--from REF] [--include PATH]... [--allow PATH]...` | Makes a worktree |
-| `remove <worktree> [--force]` | Removes a linked worktree, keeps its branch. Git refuses one with changes unless `--force` |
-| `list [repo] [--filter TEXT] [--branch TEXT] [--lane SLUG] [--locked\|--unlocked] [--compact] [--stale\|--active-only] [--merged] [--kind KIND] [--limit N]` | Filter and count main, linked and spare worktrees |
+| `create <repo> <dest> [--parents] [--progress] [--branch NAME] [--from REF] [--include PATH]... [--allow PATH]... [--ttl DUR] [--from-pool] [--share-cache DIR]... [--share-venv DIR]` | Makes a worktree |
+| `run <dest> [--timeout DUR] -- <cmd> [args...]` | Run in an existing directory and return the child exit code |
+| `prune-expired [repo] [--dry-run] [--force]` | Remove expired temporary worktrees |
+| `remove <worktree> [--delete-branch] [--force]` | Remove a linked checkout and keep its branch by default |
+| `list [repo] [--filter TEXT] [--branch TEXT] [--lane SLUG] [--locked\|--unlocked] [--compact] [--stale\|--active-only] [--merged] [--expired-only] [--kind KIND] [--limit N]` | Filter and count main, linked and spare worktrees |
 | `pool warm <repo> --count N [--include PATH]... [--allow PATH]...` | Fills the pool up to `N` spares matching `HEAD`, `.bsapallow`, includes and allowed files |
 | `pool claim <repo> <dest> [--branch NAME] [--include PATH]... [--allow PATH]...` | Hands over one spare |
-| `pool status <repo>` | Spares that are ready, have different rules or belong to other commits |
+| `pool seed [repo] [--ttl DUR] [--max-slots N] [--allow-fallback]` | Save a reusable snapshot |
+| `pool status [repo]` | List spare readiness and snapshot counts |
+| `pool prune [repo] [--ttl DUR] [--max-slots N]` | Remove expired, broken and excess snapshots |
 | `pool gc <repo> [--max-age-hours N]` | Removes what crashed runs left and spares of that age (default 168 hours) |
 | `clone <src> <dst> [--trust-cache] [--skip GLOB]... [--allow PATH]...` | Clones a folder without Git |
-| `doctor [directory]` | Check Git and test native cloning with temporary files |
-| `torture-check [--all] [--only N]` | The 24 checks below |
+| `doctor [directory]` | Check Git, native cloning, snapshot health, expired worktrees and stale registrations |
+| `torture-check [--all] [--only N]` | The 28 checks below |
 
-`create`, `pool warm` and `clone` also take `--allow-fallback` and `--keep-external-links`. The `pool` commands take
+`create`, `pool warm` and `clone` also take `--allow-fallback` and `--keep-external-links`. The spare commands (`warm`, `claim`, `status`, `gc`) take
 `--pool-dir`; the default is `bsap-pool` in the shared `.git` folder.
 
 | Exit status | Meaning |
@@ -324,15 +375,20 @@ other writes can distort the result. The refusal and fallback checks also need w
 23. Missing doctor paths, parent creation, early branch and base refusals, copy measurements, progress and execute bit repair with `core.fileMode=false`
 24. Active and stale counts, lane boundaries, lock filters, compact rows and platform help
 
+25. Run in a directory with exact output, child status, timeout and missing path checks
+26. Expiry filters, dry run, dirty refusal, clean pruning and stale registrations
+27. Merged, unmerged, protected and multiply checked out branches
+28. Cold miss, warm hit, in-place mutation isolation, incompatible venv and snapshot expiry
+
 ## Dependencies
 
-`package.lock` pins the hash of each Git dependency. `bcow` stays at 0.2.0. `bsafe` and `btelemetry` use 0.3.0. `bsafe` receives `.Fs`. `bcow` receives `.Fs`, `.Scheduler` and FFI for parallel clones.
+`package.lock` pins the hash of each Git dependency. `bcow` uses 0.3.0. `bsafe` and `btelemetry` use 0.4.0. `bsafe` receives `.Fs`. `bcow` receives `.Fs`, `.Scheduler` and FFI for parallel clones.
 
 | Package | Commit | For |
 |---|---|---|
-| `bcow` | `8f9941e24b2b6d015471f9a9fcbdf1a6aeda8602` | File clones and the macOS directory syscall (`allow_ffi: true`) |
-| `bsafe` | `c8af70e396b0876317fa2bc334c0d1095e1dc877` | The names of secrets, and paths without links |
-| `btelemetry` | `7413c5be3e5b10a1e6b2d0ff9198384b9e3df95c` | Local CLI metrics and peak RSS |
+| `bcow` | `f28baa02a8dd3a4c9e85d8f3233e2f0e7037311e` | File clones and the macOS directory syscall (`allow_ffi: true`) |
+| `bsafe` | `5909e486fe6172e4fce9e4db148a1c7afb95220c` | The names of secrets, and paths without links |
+| `btelemetry` | `550f76d80d85b262344aac10eccbf5ebeb0be5d8` | Local CLI metrics and peak RSS |
 
 To build from other places, change `url` in `package.blood` and run `blood pkg update`.
 

@@ -21,6 +21,8 @@ pub struct Setup {
 pub struct Note {
     pub base: str,
     pub created_ms: u64,
+    pub created_epoch_ms: u64 = 0,
+    pub expires_epoch_ms: Option<u64> = .None,
     pub spare: bool,
     pub includes: Vec<str>,
     /// The secrets that `--allow` let in.

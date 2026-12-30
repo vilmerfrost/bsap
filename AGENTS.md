@@ -1,4 +1,21 @@
-# AGENTS.md: `bsap` v2.7.0
+# AGENTS.md: `bsap` v2.8.0
+
+## Temporary worktrees and snapshots
+
+Use `bsap run DEST --timeout 2m -- CMD ARGS` to inherit both output streams and the child exit code.
+Keep every argument after `--` literal. A timeout exits 124. A JSON receipt follows child stdout.
+Store `--ttl` creation and expiry in the registration's `bsap.json` in epoch milliseconds.
+Filter `list --expired-only` before the limit. Use `prune-expired --dry-run` before deletion.
+Skip main, spares, stale and locked rows. Refuse dirty trees unless forced.
+For `remove --delete-branch`, hold the branch lock, check ancestry against the primary HEAD,
+protect main, master, HEAD and other checkouts even with force, then delete only the verified tip.
+
+Keep reusable `pool seed`, `pool status` and `pool prune` snapshots separate from single-use spares.
+Key acquisition by commit and parsed rules. Restore only approved paths and keep Git refresh and execute checks.
+`create --from-pool` falls back to the normal checkout. For `--share-cache` and `--share-venv`,
+require isolated copies before publication. Compare the versioned interpreter without running it.
+Use `--handle` for compact bsafe receipts. Doctor reports pool health, expiry and stale registrations.
+Checks 25–28 cover these paths and report cold and warm times.
 
 Build with Blood 0.0.28. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
@@ -22,7 +39,7 @@ JSON includes the primary `repo` path and `head` commit even for an empty select
 Use `bsap list --active-only --branch 'lane/*' --locked --compact` for one line per live locked checkout.
 Use `--unlocked` for the other lock state. `--lane red` selects `red`, `lane/red` and branches under `lane/red/`.
 Git lock state and liveness are independent. A missing, prunable or invalid linked checkout is stale even when locked.
-JSON counts `total` after the branch, lane, lock, kind, search, stale and merge filters. Then `--active-only` removes
+JSON counts `total` after the branch, lane, lock, kind, search, expiry, stale and merge filters. Then `--active-only` removes
 `skipped_stale` entries. The limit removes `coverage.omitted` more. The rest are `shown` (also `count`).
 `coverage.scanned` counts all Git rows. `coverage.excluded` counts all filter exclusions.
 Rows include `path`, `canonical_path`, `branch`, `head`, `is_main`, `is_locked`, `is_prunable`, `is_active`
@@ -57,6 +74,8 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 | `src/main.blood` | The only `provide { std.sys.Host }` outside tests |
 | `src/cli.blood` | Arguments, reports, exit status |
 | `src/worktree.blood` | `create`, `remove`, `list` |
+| `src/lifecycle.blood`, `src/handles.blood` | Child execution, expiry, branch deletion and handles |
+| `src/snapshots.blood`, `src/sharing.blood` | Reusable snapshots and cache isolation |
 | `src/pool.blood` | `warm`, `claim`, `status`, `gc` |
 | `src/copy.blood`, `src/directory.blood` | The fenced copy, APFS directory clones and link checks |
 | `src/patterns.blood` | Root-relative config exceptions and skip globs |
@@ -65,7 +84,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 | `src/setup.blood` | Staging folders, their lock files and the cleanup after a crash |
 | `src/git.blood` | The only place that starts git |
 | `src/lab.blood`, `src/torture*.blood` | The torture suite |
-| `package.blood`, `package.lock` | Pinned `bcow` 0.2.0 (`.Fs`, `.Scheduler`, FFI), `bsafe` 0.3.0 (`.Fs`) and `btelemetry` 0.3.0 (`.Clock`, `.Env`, `.Fs`, FFI) |
+| `package.blood`, `package.lock` | Pinned `bcow` 0.3.0 (`.Fs`, `.Scheduler`, FFI), `bsafe` 0.4.0 (`.Fs`) and `btelemetry` 0.4.0 (`.Clock`, `.Env`, `.Fs`, FFI) |
 
 ## Rules for changes
 
@@ -91,7 +110,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 ```sh
 blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test
-blood build --release -o ./bsap && ./bsap torture-check --all   # 24/24
+blood build --release -o ./bsap && ./bsap torture-check --all   # 28/28
 bsynth scan --repo . --json                                    # 0 hazards
 ```
 

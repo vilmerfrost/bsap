@@ -17,6 +17,8 @@ priv fn telemetry_command(args: Vec<str>) -> str {
         "--help" | "-h" => "help",
         "--version" => "version",
         "create" => "create",
+        "run" => "run",
+        "prune-expired" => "prune-expired",
         "remove" => "remove",
         "list" => "list",
         "doctor" => "doctor",

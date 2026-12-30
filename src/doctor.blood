@@ -1,10 +1,12 @@
 namespace bsap
 
 @derive(std.Json)
-priv struct DoctorReport { ok: bool, git: str, directory: str, native_method: str, cow_supported: bool, hint: str }
+priv struct DoctorReport { ok: bool, git: str, directory: str, native_method: str, cow_supported: bool, hint: str,
+    snapshots: Option<bcow.PoolStats> = .None, expired_worktrees: u64 = 0, stale_registrations: u64 = 0,
+    pool_healthy: Option<bool> = .None }
 
 priv fn run_doctor(g: Git, rest: Vec<str>) -> (str, str)
-    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process } fails { BsapError }
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BsapError }
 {
     let a = Args.parse(rest, [], ["--json"])?
     if !a.words.is_empty() { a.expect(1, "doctor [directory] [--json]")? }
@@ -18,5 +20,19 @@ priv fn run_doctor(g: Git, rest: Vec<str>) -> (str, str)
     let cow_supported = bcow.probe_cow_support(directory)
     let hint = if cow_supported { "Keep source and destination on this volume." } else { "Check write access or pass --allow-fallback to allow byte copies." }
     let report = DoctorReport { ok: true, git, directory, native_method, cow_supported, hint }
-    (std.json.encode(report), "${report.git}\n${report.directory}  ${report.native_method}=$cow_supported\n${report.hint}")
+    let health: str = ""
+    if (try list_repo(g, report.directory)) is .Ok(repo) {
+        let now = wall_ms()
+        for row in move primary_rows(g, repo)? {
+            checkout_state(repo, mut row, now)
+            if row.stale { report.stale_registrations += 1 }
+            if row.expired { report.expired_worktrees += 1 }
+        }
+        let stats = snapshot_health(repo)?
+        report.snapshots = .Some(stats)
+        let healthy = stats.total_slots == stats.valid_slots + stats.expired_slots
+        report.pool_healthy = .Some(healthy)
+        health = "\npool healthy=$healthy, ${stats.valid_slots} valid snapshots, ${stats.expired_slots} expired, ${report.expired_worktrees} expired worktrees, ${report.stale_registrations} stale registrations"
+    }
+    (std.json.encode(report), "${report.git}\n${report.directory}  ${report.native_method}=$cow_supported\n${report.hint}$health")
 }

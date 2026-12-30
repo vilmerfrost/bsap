@@ -185,6 +185,8 @@ pub struct WorktreeRow {
     pub missing: bool,
     pub stale: bool = false,
     pub merged: bool = false,
+    pub ttl_remaining: Option<u64> = .None,
+    pub expired: bool = false,
 }
 
 /// What git knows about its worktrees; the main one comes first.

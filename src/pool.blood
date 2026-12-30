@@ -31,6 +31,7 @@ pub struct StatusReport {
     /// Same commit, different repository exceptions.
     pub other_patterns: u64 = 0,
     pub spares: Vec<SpareRow>,
+    pub snapshots: Option<bcow.PoolStats> = .None,
 }
 
 @derive(std.Json)

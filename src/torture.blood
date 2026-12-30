@@ -1,6 +1,6 @@
 namespace bsap
 
-// `bsap torture-check`: twenty-two ways to break a worktree tool. A check that cannot run here fails; it never
+// `bsap torture-check`: twenty-eight ways to break a worktree tool. A check that cannot run here fails; it never
 // counts as passed.
 
 /// Made up, and searched for in every copy that must not hold a secret.
@@ -12,7 +12,7 @@ pub struct CheckRow { pub number: u64, pub name: str, pub passed: bool, pub deta
 @derive(std.Json)
 pub struct TortureReport { pub ok: bool, pub passed: u64, pub total: u64, pub checks: Vec<CheckRow> }
 
-const NAMES: [str; 24] = [
+const NAMES: [str; 28] = [
     "native copy-on-write clones",
     "strict mode never fakes a clone",
     "edits stay on their side",
@@ -37,6 +37,10 @@ const NAMES: [str; 24] = [
     "agent output and bare worktrees",
     "parent creation, branch preflight and file verification",
     "active lanes and locked worktrees",
+    "child command and timeout",
+    "temporary checkout expiry",
+    "merged branch deletion",
+    "snapshot and shared cache isolation",
 ]
 
 priv fn check_native(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
@@ -616,13 +620,17 @@ priv fn run_check(lab: Lab, number: u64) -> str needs { std.sys.Fs, std.sys.Proc
         22 => check_agent_cli(lab)?,
         23 => check_create_preflight(lab)?,
         24 => check_active_list(lab)?,
+        25 => check_run(lab)?,
+        26 => check_expiry(lab)?,
+        27 => check_deletion(lab)?,
+        28 => check_snapshots(lab)?,
         _ => fail Flaw { why: "there is no check $number" },
     }
 }
 
 /// Runs all checks, or the one that `--only` names.
 pub fn torture_check(raw: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.os.Libc, bcow.CowSys } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, bcow.CowSys } fails { std.sys.IoError }
 {
     let picked = try { let a = Args.parse(raw, ["--only"], ["--all", "--json"])?; a.expect(0, "torture-check [--all] [--only N]")?; a.number("--only", 0)? } catch {
         e => return report_error(if raw.contains("--json") { ["torture-check", "--json"] } else { ["torture-check"] }, e)?,
