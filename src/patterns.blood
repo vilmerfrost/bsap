@@ -44,8 +44,21 @@ priv fn path_match(pattern: str, path: str) -> bool {
     matched[parts.len()]
 }
 
-priv fn skipped(patterns: Vec<str>, rel: str, leaf: str) -> bool {
+// Match literal skips in constant time, keeping glob syntax separate from bsafe's policy.
+pub struct Skips { exact: Set<str>, globs: Vec<str> }
+
+pub fn Skips.new(patterns: Vec<str>) -> Skips {
+    let skips = Skips { exact: Set.new<str>(), globs: [] }
     for pattern in patterns {
+        if pattern.contains("*") || pattern.contains("?") { skips.globs.push(pattern.clone()) }
+        else { let _ = skips.exact.insert(pattern.clone()) }
+    }
+    skips
+}
+
+pub fn Skips.matches(skips: Skips, rel: str, leaf: str) -> bool {
+    if !skips.exact.is_empty() && (skips.exact.contains(leaf) || skips.exact.contains(rel)) { return true }
+    for pattern in skips.globs {
         if pattern.contains("/") {
             if path_match(pattern, rel) { return true }
         } else if component_match(pattern, leaf) { return true }

@@ -1,11 +1,16 @@
-# AGENTS.md: `bsap` v2.5.3
+# AGENTS.md: `bsap` v2.6.0
 
-Build with Blood 0.0.26. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
+Build with Blood 0.0.28. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
 On APFS, `clone` scans the source and checks the staged directory clone before publishing. Only `--trust-cache` skips scanning ordinary names. Check links even then. `--allow PATH`, `--skip GLOB` and Linux use the filtered per-file path. New APFS include directories use checked directory clones. Fall back for links or fenced names.
+Prepare one `bsafe.fence.CompiledFence` per operation. Keep literal skips in a set. Check skipped names and hard-link aliases without allowances.
+Use `bcow.clone_dir_fast` only for private APFS staging. Accept only a checked native result. Compare the filtered walker with `bcow.clone_tree` on a private link-free fixture.
 Pin parent directories for batches of siblings. Check aliases under fenced and skipped folders when hard links are queued.
 Keep relative Git pointers only inside the copy. Count only sparse files left after reapply. Preserve read-only directories and support forced removal.
 Show up to three secret and link paths per category in text. Keep successful setup cleanup local. GC releases the claim lock before deleting trees.
+Preserve the 64 KiB fallback buffer after hashing. GC must leave empty staging directories alone.
+`cow_supported` describes capability. `copy_method` comes from measured file counts. Persist these before publishing.
+Pool status and claim return warm measurements or `unknown` with null counts for old spares. Keep the claim lock through the staging rename.
 Only `create` reads `.bsapallow`. Git supplies matching tracked rule files from the commit. Keep these exceptions out of includes and the pool.
 
 `bsap list [repo]` defaults to the current checkout. Try `bsap list --filter login --branch fix --limit 10 --json`.
@@ -40,7 +45,7 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 | `src/setup.blood` | Staging folders, their lock files and the cleanup after a crash |
 | `src/git.blood` | The only place that starts git |
 | `src/lab.blood`, `src/torture*.blood` | The torture suite |
-| `package.blood`, `package.lock` | Pinned Git dependencies for `bcow` and `bsafe` (`.Fs`) and `btelemetry` (`.Clock`, `.Env`, `.Fs`, FFI) |
+| `package.blood`, `package.lock` | Pinned 0.2.0 dependencies for `bcow` (`.Fs`, `.Scheduler`, FFI), `bsafe` (`.Fs`) and `btelemetry` (`.Clock`, `.Env`, `.Fs`, FFI) |
 
 ## Rules for changes
 

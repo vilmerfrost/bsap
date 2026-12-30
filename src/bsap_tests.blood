@@ -11,8 +11,8 @@ test "repo patterns are relative, anchored and case sensitive" {
         assert !repo_allowed(["**"], path, denied(path, []) ?? "unfenced")
     }
     assert repo_allowed(["**"], "é.SECRET", denied("é.SECRET", []) ?? "unfenced")
-    assert skipped(["*.toml"], "sub/secrets.toml", "secrets.toml")
-    assert !skipped(["sub/*.toml"], "sub/more/secrets.toml", "secrets.toml")
+    assert Skips.new(["*.toml"]).matches("sub/secrets.toml", "secrets.toml")
+    assert !Skips.new(["sub/*.toml"]).matches("sub/more/secrets.toml", "secrets.toml")
     for bad in ["/abs", "..", "a/../b", "../key", "C:/bad", "a\\b", "foo\0bar"] {
         assert (try parse_allow(bad)) is .Err(.Usage { .. })
     }
@@ -244,8 +244,8 @@ test "external links are kept only on request, and never when they lead back or 
         std.sys.Fs.make_dir_all("$root/repo")?
         std.sys.write_text("$root/tool", "x")?
         std.sys.write_text("$root/client.pem", "made up")?
-        let keep = CopyRules { keep_external_links: true }
-        assert judge_link("$root/repo", "a", "$root/tool", CopyRules {}) is .Refuse
+        let keep = CopyRules { keep_external_links: true }.prepare()
+        assert judge_link("$root/repo", "a", "$root/tool", CopyRules {}.prepare()) is .Refuse
         assert judge_link("$root/repo", "a", "$root/tool", keep) is .Keep
         assert judge_link("$root/repo", "a", "../tool", keep) is .Refuse
         assert judge_link("$root/repo", "a", "$root/client.pem", keep) is .Secret
@@ -264,10 +264,10 @@ test "the fence keeps harmless names, and an allowed path opens nothing beside i
     assert denied("talk/other.key", allow) is .Some(_)
     assert denied(".aws/real", allow) is .Some(_)
     assert leads_to_allowed(".aws", allow) && !leads_to_allowed(".aw", allow) && !leads_to_allowed(".aws/sample", allow)
-    let in_kube = CopyRules { above: "/fixture/.kube" }
+    let in_kube = CopyRules { above: "/fixture/.kube" }.prepare()
     assert in_kube.denied("config") is .Some(_)
     assert in_kube.denied("notes.txt") is .None
-    assert CopyRules {}.denied("config") is .None
+    assert CopyRules {}.prepare().denied("config") is .None
     for path in ["", ".", "..", "../a", "/a", "a/", "a//b", "a/../b", "./a"] { assert (try check_plain("--allow", path)) is .Err(.Usage { .. }) }
     check_plain("--allow", "talk/slides.key")?
 }
@@ -314,6 +314,17 @@ test "the branch lock is one for all worktrees of a repository" {
     }
 }
 
+test "copy method distinguishes measured work from volume capability" {
+    let count = CopyCount {}
+    assert count.method() == "none"
+    count.file(true, 1)
+    if std.os.target() is .Linux { assert count.method() == "ficlone" }
+    else { assert count.method() == "clonefile" }
+    count.file(false, 2)
+    assert count.method() == "mixed"
+    assert CopyCount { files_copied_fallback: 1 }.method() == "byte_copy"
+}
+
 test "a note from before --allow is still read" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bsap")?
@@ -321,6 +332,8 @@ test "a note from before --allow is still read" {
         std.sys.write_text("${tmp.path()}/bsap.json", r#"{"base":"b","created_ms":1,"spare":true,"includes":[]}"#)?
         let .Some(note) = read_note(tmp.path()) else { assert false; return }
         assert note.spare && note.allow.is_empty()
+        assert note.copy_method == "unknown" && note.cow_supported is .None
+        assert note.files_cloned_cow is .None && note.files_copied_fallback is .None
     }
 }
 
@@ -340,10 +353,18 @@ test "create, warm, claim and gc in one repository" {
         assert Repo.open(g, "$root/tree")?.common == repo.common
         assert (try create(g, repo, CreateAsk { dest: "$root/other", branch: "one", allow_fallback: true })) is .Err(.BranchTaken { .. })
         let ask = WarmAsk { count: 2, allow_fallback: true }
-        assert warm(g, repo, ask)?.created == 2
+        let warmed = warm(g, repo, ask)?
+        assert warmed.created == 2
+        let first = warmed.spares[0]
+        let waiting = status(repo, "")?.spares[0]
+        assert waiting.copy_method == first.copy_method && waiting.cow_supported == .Some(first.cow_supported)
+        assert waiting.files_cloned_cow == .Some(first.files_cloned_cow)
+        assert waiting.files_copied_fallback == .Some(first.files_copied_fallback)
         assert warm(g, repo, ask)?.created == 0
         let got = claim(g, ClaimAsk { repo: repo.top.clone(), dest: "$root/claimed", branch: "two" })?
-        assert got.spares_left == 1
+        assert got.spares_left == 1 && got.pool_dir == warmed.pool_dir
+        assert got.copy_method == waiting.copy_method && got.cow_supported == waiting.cow_supported
+        assert got.files_cloned_cow == waiting.files_cloned_cow && got.files_copied_fallback == waiting.files_copied_fallback
         lab.is_clean("$root/claimed")?
         assert gc(repo, "", 1)?.spares_expired == 0
         assert gc(repo, "", 0)?.spares_expired == 1
@@ -453,9 +474,30 @@ test "excluded directory identities are collected only for pending hard links" {
         let rules = CopyRules { skip: ["skipped"], allow_fallback: true }
         let count = CopyCount {}
         make_dirs("$root/dst")?
-        copy_fenced("$root/src", "", "$root/dst", rules, mut count)?
+        copy_fenced("$root/src", "", "$root/dst", rules.prepare(), mut count)?
         assert count.secrets_skipped == 3 && count.others_skipped == 1
         assert files_below("$root/dst")? == ["in/.git", "safe"]
+    }
+}
+
+test "filtered batches agree with bcow clone_tree on a private link-free fixture" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-parity")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        for i in 0..260 { put("$root/src/pkg/item$i", "val$i")? }
+        put("$root/src/pkg/omit", "ignored")?
+        put("$root/src/omit", "ignored")?
+        let skips: Vec<str> = ["omit", "pkg/item17"]
+        // Only this fixture is immutable and known to have no aliases. The
+        // general tree API cannot check a queued source inode on its open fd.
+        let reference = bcow.clone_tree("$root/src", "$root/reference", skips, true)?
+        let rules = CopyRules { skip: skips, allow_fallback: true }
+        let (actual, _, _) = clone_folder(Git.load(), CloneAsk { from: "$root/src", to: "$root/filtered", rules })?
+        assert reference.skipped == 3 && reference.bytes_logical == actual.bytes_logical
+        assert reference.files_cloned_cow == actual.files_cloned_cow
+        assert reference.files_copied_fallback == actual.files_copied_fallback
+        assert files_below("$root/reference")? == files_below("$root/filtered")?
     }
 }
 
@@ -465,24 +507,24 @@ test "batched copies keep order, reject switched files and use checked include c
         defer std.r#test.TempDir.close(move tmp)?
         let root = std.sys.Fs.resolve(tmp.path())?
         for i in 0..260 { put("$root/src/cache/file$i", "abc")? }
-        let checked = CopyRules { above: "cache", into_worktree: true }
-        let fast = directory_copy("$root/src/cache", root, "cache", checked, false)?
+        let checked = CopyRules { into_worktree: true }.prepare()
+        let fast = directory_copy("$root/src/cache", "$root/cache", "cache", checked, false)?
         if std.os.target() is .MacOs {
             assert fast is .Some(c) && c.directory_clone && c.files_cloned_cow == 260 && c.bytes_logical == 780
         } else { assert fast is .None }
         put("$root/src/cache/.env", MARKER)?
-        assert directory_copy("$root/src/cache", root, "blocked", checked, false)? is .None
+        assert directory_copy("$root/src/cache", "$root/blocked", "cache", checked, false)? is .None
         assert !present("$root/blocked")
         make_dirs("$root/dest/cache")?
         let paths: Vec<str> = []
         for i in 0..260 { paths.push("cache/file$i") }
         paths.push("cache/.env")
         let pending = [Pending { rel: path.clone(), id: .None } for path in paths]
-        let out = clone_many(policy([]), "$root/src", pending, "$root/dest", true)
+        let out = clone_many(checked.fence, "$root/src", pending, "$root/dest", true)
         assert out.len() == 261 && out[259].outcome is .Done { size: 3, .. } && out[260].outcome is .Secret
         let id = std.sys.Fs.lstat("$root/src/cache/file1")?.file_id()
         let wrong: Vec<Pending> = [Pending { rel: "cache/file2", id }]
-        assert clone_many(policy([]), "$root/src", wrong, "$root/dest", true)[0].outcome is .Moved { .. }
+        assert clone_many(checked.fence, "$root/src", wrong, "$root/dest", true)[0].outcome is .Moved { .. }
     }
 }
 

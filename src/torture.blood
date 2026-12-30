@@ -44,6 +44,8 @@ priv fn check_native(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fail
     let dest = "${lab.root}/native-tree"
     let r = read_json<CreateReport>(lab.bsap(["create", repo, dest.clone(), "--branch", "work", "--include", "deps"], 0)?)?
     need(r.cow_supported && r.files_cloned_cow == 61, "expected 61 clones, got ${r.files_cloned_cow}")?
+    let method = if std.os.target() is .Linux { "ficlone" } else { "clonefile" }
+    need(r.copy_method == method, "unexpected native method: ${r.copy_method}")?
     need(r.files_copied_fallback == 0, "${r.files_copied_fallback} files were copied")?
     need(r.files_written_by_git == 0, "git had to write ${r.files_written_by_git} files")?
     need(r.branch == "work" && lab.g(dest, ["symbolic-ref", "--short", "HEAD"])?.trim() == "work", "the branch is wrong")?
@@ -103,12 +105,12 @@ priv fn fallback_on(lab: Lab, place: str) -> str needs { std.sys.Fs, std.sys.Pro
     let repo = lab.sample("fallback", 12)?
     let dest = "$place/tree"
     let r = read_json<CreateReport>(lab.bsap(["create", repo.clone(), dest.clone(), "--branch", "copied", "--allow-fallback"], 0)?)?
-    need(!r.cow_supported && r.files_cloned_cow == 0, "a copy was reported as a clone")?
+    need(r.copy_method == "byte_copy" && !r.cow_supported && r.files_cloned_cow == 0, "a copy was reported as a clone")?
     need(r.files_copied_fallback == 12, "expected 12 copies, got ${r.files_copied_fallback}")?
     lab.is_clean(dest)?
     need(files_below("$dest/src")? == files_below("$repo/src")?, "files are missing")?
     let c = read_json<CloneReport>(lab.bsap(["clone", "$dest/src", "$place/copy", "--allow-fallback"], 0)?)?
-    need(c.files_cloned_cow == 0 && c.files_copied_fallback == 12, "the folder copy was counted wrong")?
+    need(c.copy_method == "byte_copy" && c.files_cloned_cow == 0 && c.files_copied_fallback == 12, "the folder copy was counted wrong")?
     need(get("$place/copy/part3/file3.txt")? == "file 3\n", "the copy holds other bytes")?
     no_trash(place)?
     let _ = lab.bsap(["remove", dest], 0)?
@@ -308,7 +310,15 @@ priv fn check_claims(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fail
     let won = claim_race(lab, repo, "crowd", 8)?
     need(won == 3, "$won of 8 claims got 3 spares")?
     let _ = lab.bsap(["pool", "warm", repo.clone(), "--count", "1"], 0)?
+    let waiting = read_json<StatusReport>(lab.bsap(["pool", "status", repo.clone()], 0)?)?
+    need(waiting.ready == 1 && waiting.spares.len() == 1, "wrong spare count before claim")?
+    let row = waiting.spares[0]
     let r = read_json<ClaimReport>(lab.bsap(["pool", "claim", repo, "${lab.root}/claims-timed"], 0)?)?
+    need(r.base == waiting.head && r.pool_dir == waiting.pool_dir && r.spares_left == 0, "claim metadata changed")?
+    need(r.cow_supported == .Some(true) && row.cow_supported == r.cow_supported, "lost warm probe")?
+    need(row.files_cloned_cow == .Some(20) && row.files_copied_fallback == .Some(0), "wrong warm counts")?
+    need(r.files_cloned_cow == row.files_cloned_cow && r.files_copied_fallback == row.files_copied_fallback, "lost warm counts")?
+    need(r.copy_method == row.copy_method && (r.copy_method == "ficlone" || r.copy_method == "clonefile"), "lost warm method")?
     "12 races of 2 claims for 1 spare: 1 winner each; 8 claims for 3 spares: 3 winners; a warm claim took ${r.elapsed_us / 1000}.${(r.elapsed_us / 100) % 10} ms"
 }
 

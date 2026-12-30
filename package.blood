@@ -1,7 +1,7 @@
 Package {
     name: "bsap"
-    version: "2.5.3"
-    toolchain: "0.0.26"
+    version: "2.6.0"
+    toolchain: "0.0.28"
     entry: "bsap.main"
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
@@ -9,19 +9,19 @@ Package {
     deps: [
         Dep {
             name: "btelemetry"
-            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "eadbecc12be38da4d1345de07addf2e2ac8194b0" }
+            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "ad4e056526c23d89d77528fbc64b3ecd3861dc85" }
             caps: [.Clock, .Env, .Fs]
             allow_ffi: true
         }
         Dep {
             name: "bcow"
-            source: .Git { url: "https://github.com/vilmerfrost/bcow.git", rev: "aa6dc9384a54d14578baeac2a9197cfb1d3430e1" }
-            caps: [.Fs]
+            source: .Git { url: "https://github.com/vilmerfrost/bcow.git", rev: "8f9941e24b2b6d015471f9a9fcbdf1a6aeda8602" }
+            caps: [.Fs, .Scheduler]
             allow_ffi: true
         }
         Dep {
             name: "bsafe"
-            source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "bd21c96f58007b7b8d8dda26775241bd849f531b" }
+            source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "839f35092bdcdc82355c5e0a6dfef49075e0d879" }
             caps: [.Fs]
         }
     ]

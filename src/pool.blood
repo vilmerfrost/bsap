@@ -11,6 +11,10 @@ pub struct SpareRow {
     pub path: str,
     pub base: str,
     pub age_minutes: u64,
+    pub copy_method: str = "unknown",
+    pub cow_supported: Option<bool> = .None,
+    pub files_cloned_cow: Option<u64> = .None,
+    pub files_copied_fallback: Option<u64> = .None,
     pub includes: Vec<str>,
     pub allow: Vec<str>,
 }
@@ -48,6 +52,12 @@ pub struct ClaimReport {
     /// The fenced files that `--allow` let in, here or when the spare was made.
     pub allow: Vec<str>,
     pub spares_left: u64,
+    pub pool_dir: str,
+    /// Measurements from warming. Claim moves the spare without copying it.
+    pub copy_method: str = "unknown",
+    pub cow_supported: Option<bool> = .None,
+    pub files_cloned_cow: Option<u64> = .None,
+    pub files_copied_fallback: Option<u64> = .None,
     pub elapsed_ms: u64,
     pub elapsed_us: u64,
 }
@@ -82,7 +92,7 @@ priv fn read_spares(repo: Repo, pool: str, base: str, mut out: Vec<Spare>) needs
         let .Some(folder) = git_folder(repo.common, path) else { continue }
         if lock_reason(folder) != SPARE_REASON { continue }
         let .Some(note) = read_note(folder) else { continue }
-        if note.base == base { out.push(Spare { path, base: base.clone(), folder, note }) }
+        if note.spare && note.base == base { out.push(Spare { path, base: base.clone(), folder, note }) }
     }
 }
 
@@ -212,11 +222,16 @@ priv fn move_out(g: Git, repo: Repo, pool: str, setup: Setup, to: str, ask: Clai
     bring_back(g, tree, ask.allow)?
     let allow = was.allow.clone()
     for path in ask.allow { if !allow.contains(path) { allow.push(path.clone()) } }
-    let note = Note { base: repo.head.clone(), created_ms: wall_ms(), spare: false, includes: was.includes.clone(), allow: allow.clone() }
+    let note = was.clone()
+    note.created_ms = wall_ms()
+    note.spare = false
+    note.allow = allow.clone()
     write_note(folder, note)?
     install(g, Ready { tree, folder, branch: ask.branch.clone(), spare: false }, to)?
     ClaimReport {
         ok: true, worktree_path: to.clone(), branch: ask.branch.clone(), base: repo.head.clone(), includes: was.includes.clone(),
+        pool_dir: pool.clone(), copy_method: was.copy_method.clone(), cow_supported: was.cow_supported,
+        files_cloned_cow: was.files_cloned_cow, files_copied_fallback: was.files_copied_fallback,
         allow, spares_left, elapsed_ms: 0, elapsed_us: 0,
     }
 }
@@ -286,6 +301,8 @@ pub fn status(repo: Repo, pool_dir: str) -> StatusReport needs { std.sys.Fs, std
     let ready = ready_count(all, repo.head)
     let rows = [SpareRow {
         path: s.path.clone(), base: s.base.clone(), includes: s.note.includes.clone(), allow: s.note.allow.clone(),
+        copy_method: s.note.copy_method.clone(), cow_supported: s.note.cow_supported,
+        files_cloned_cow: s.note.files_cloned_cow, files_copied_fallback: s.note.files_copied_fallback,
         age_minutes: now.saturating_sub(s.note.created_ms) / 60_000,
     } for s in all]
     StatusReport { ok: true, pool_dir: pool, head: repo.head.clone(), ready, other_base: rows.len() - ready, spares: rows }

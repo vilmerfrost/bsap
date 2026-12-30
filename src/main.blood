@@ -58,3 +58,26 @@ test "telemetry counts stdout bytes and only labels known commands" {
         }
     }
 }
+
+test "claim prints one JSON record with the warm result and no progress output" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-json")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let lab = Lab.open(root)?
+        let repo = Repo.open(lab.git, lab.sample("repo", 3)?)?
+        let ready = warm(lab.git, repo, WarmAsk { count: 1, allow_fallback: true })?
+        provide { std.sys.Stdio.Capture } {
+            let total = std.sync.Atomic.new(0u64)
+            assert run_counted(["pool", "claim", repo.top.clone(), "$root/worker", "--json"], total)? == 0
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.lines().len() == 1 && total.load(.Relaxed) == output.len()
+            let got = std.json.decode<ClaimReport>(output)?
+            assert got.ok && got.worktree_path == "$root/worker" && got.base == repo.head
+            assert got.spares_left == 0 && got.copy_method == ready.spares[0].copy_method
+            assert got.files_cloned_cow == .Some(ready.spares[0].files_cloned_cow)
+            assert got.files_copied_fallback == .Some(ready.spares[0].files_copied_fallback)
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+    }
+}

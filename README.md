@@ -1,4 +1,4 @@
-# bsap v2.5.3
+# bsap v2.6.0
 
 ## Quick start for agents
 
@@ -26,7 +26,7 @@ A merged linked branch has a tip reachable from the primary HEAD, including a ba
 > `bcow` and `bsafe`. Its license is in [LICENSE](LICENSE), the notice of `sap` in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
 
 Git worktrees and folder copies that share their disk blocks with the original until one side changes. Pure Blood
-`0.0.26`; no Python. macOS (APFS `clonefile`) and Linux (`FICLONE`).
+`0.0.28`; no Python. macOS (APFS `clonefile`) and Linux (`FICLONE`).
 
 ```sh
 bsap create . ../fix-login --branch fix/login --include node_modules
@@ -45,7 +45,7 @@ bsap clone fixtures /tmp/run-1/fixtures
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.1.0](https://github.com/vilmerfrost/btelemetry/tree/eadbecc12be38da4d1345de07addf2e2ac8194b0).
+The CLI uses [btelemetry 0.2.0](https://github.com/vilmerfrost/btelemetry/tree/ad4e056526c23d89d77528fbc64b3ecd3861dc85).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each invocation logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
@@ -60,7 +60,7 @@ Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
 
 ## Build
 
-You need Blood `0.0.26`, a C11 compiler and Git 2.36 or newer. `bcow`, `bsafe` and `btelemetry` are Git dependencies at locked commits.
+You need Blood `0.0.28`, a C11 compiler and Git 2.36 or newer. `bcow`, `bsafe` and `btelemetry` are Git dependencies at locked commits.
 See [Dependencies](#dependencies).
 
 ```sh
@@ -100,6 +100,29 @@ With `--json` every error includes `{"ok":false,"error":"<code>","message":"..."
 `create --json` reports `files_cloned_cow`, `files_copied_fallback`, `files_written_by_git`, `secrets_skipped`, `elapsed_ms`,
 `cow_supported`, `worktree_path`, `branch` and `base`, and names up to 50 skipped secrets and refused links.
 The text reports for `clone` and `create` show up to three paths per category. Only paths appear in the notes.
+
+### Linux guests and copy reports
+
+On Boat and other Linux guests, keep the pool and destination on the same filesystem.
+Use these commands when a full byte copy is acceptable if the filesystem refuses `FICLONE`.
+
+```sh
+bsap pool warm . --count 1 --allow-fallback --json
+bsap pool status . --json
+bsap pool claim . ../worker --branch worker --json
+```
+
+For a single worktree, use `bsap create . ../worker --branch worker --allow-fallback --json`.
+Omit `--allow-fallback` from `create`, `pool warm` or `clone` to require native cloning.
+A claim moves an existing spare under the pool lock. It needs no fallback flag.
+If two callers race for the last spare, one gets it and the other receives `pool_empty` (exit 3).
+
+`cow_supported` reports the volume probe. `copy_method` describes the files retained after copying.
+It is `ficlone` on Linux or `clonefile` on macOS for native copies, `byte_copy` for fallback only,
+`mixed` for both, and `none` when neither counter advanced. Git writes have their own count.
+Each status row and successful claim carries the original warm method, probe,
+`files_cloned_cow` and `files_copied_fallback`. Older spares report `unknown` and null measurements.
+A successful claim also reports `pool_dir`, `worktree_path`, `branch`, `base` and `spares_left`.
 
 ## What ends up in a worktree
 
@@ -143,7 +166,8 @@ Neither `clone` nor the pool uses these patterns.
 
 On APFS, `create` and `pool warm` also try a checked directory clone for a new include directory.
 A merge with tracked files, a fenced entry, a link or a special file uses the per-file path.
-The per-file path pins parent directories for batches of siblings and checks each open file before copying.
+Each operation prepares a single `bsafe.fence.CompiledFence` and a set of literal skips.
+Glob skips keep their component and path rules. The per-file path pins parent directories for batches of siblings and checks each open file before copying.
 When a file has hard links, the walker also checks identities under fenced and skipped directories in the copy.
 It rejects absolute Git pointers and relative pointers that escape the copy. Relative pointers within the copy stay intact.
 
@@ -152,8 +176,8 @@ bsap clone fixtures ../checked --skip '**/*.map' --json
 bsap clone node_modules ../deps --trust-cache --json
 ```
 
-On APFS, `clone` checks source names with `bsafe` before asking `bcow` to clone a clean tree with
-one `fclonefileat` call. It checks the staged result again before publishing, so a newly added
+On APFS, `clone` checks source names with `bsafe` before calling `bcow.clone_dir_fast` in private staging.
+It accepts only a native directory clone. It checks the staged result again before publishing, so a newly added
 secret or escaping link cannot slip through. The source must exist and the destination must be
 a new name outside the source, with an existing parent.
 
@@ -164,7 +188,7 @@ for escaping links. It conflicts with `--keep-external-links`. JSON reports `dir
 For these clones `bytes_measured` is false and `bytes_logical` is zero.
 
 `--allow` and `--skip` always select the fenced per-file copy, even with `--trust-cache`.
-Linux and entries that need filtering also use this path. Linux tries
+Linux and entries that need filtering also use this path. The parallel batches verify each open file against the walk. A bulk `bcow.clone_tree` cannot perform that identity check. Linux tries
 `FICLONE` and requires `--allow-fallback` for a byte copy. A skip pattern without a slash
 matches names at any depth. Other skip patterns and all repository patterns match from the root.
 `*` and `?` match within a component. A whole `**` component spans zero or more components.
@@ -245,7 +269,7 @@ other writes can distort the result. The refusal and fallback checks also need w
 4. Byte fallback with a buffer of at least 64 KiB after hashing a one-byte file
 5. Links that escape, and a folder that changes places with a link, atomically and all the time, during 20 clones
 6. `SIGKILL` at 10 points of `create`, `claim` and `clone`
-7. Races of claims for the same spare
+7. Races of claims for the same spare and copy measurements through warm, status and claim
 8. Case and Unicode in names
 9. Submodules, line endings and filters
 10. Secrets in includes, in the commit, and under hard links even when a glob skips the fenced name
@@ -264,15 +288,15 @@ other writes can distort the result. The refusal and fallback checks also need w
 
 ## Dependencies
 
-`package.lock` pins the hash of each Git dependency. `bcow` and `bsafe` receive only `.Fs`.
+`package.lock` pins the hash of each Git dependency. All three packages are at 0.2.0. `bsafe` receives `.Fs`. `bcow` receives `.Fs`, `.Scheduler` and FFI for parallel clones.
 
 | Package | Commit | For |
 |---|---|---|
-| `bcow` | `aa6dc9384a54d14578baeac2a9197cfb1d3430e1` | File clones and the macOS directory syscall (`allow_ffi: true`) |
-| `bsafe` | `bd21c96f58007b7b8d8dda26775241bd849f531b` | The names of secrets, and paths without links |
-| `btelemetry` | `eadbecc12be38da4d1345de07addf2e2ac8194b0` | Local CLI metrics and peak RSS |
+| `bcow` | `8f9941e24b2b6d015471f9a9fcbdf1a6aeda8602` | File clones and the macOS directory syscall (`allow_ffi: true`) |
+| `bsafe` | `839f35092bdcdc82355c5e0a6dfef49075e0d879` | The names of secrets, and paths without links |
+| `btelemetry` | `ad4e056526c23d89d77528fbc64b3ecd3861dc85` | Local CLI metrics and peak RSS |
 
-To build from other places, change `url` in `package.blood` and run `blood pkg lock`.
+To build from other places, change `url` in `package.blood` and run `blood pkg update`.
 
 MIT license.
 

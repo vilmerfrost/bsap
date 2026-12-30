@@ -1,8 +1,8 @@
 namespace bsap
 
-pub const VERSION: str = "2.5.3"
+pub const VERSION: str = "2.6.0"
 
-const HELP: str = r#"Use this instead of git worktree add or cp for copy-on-write worktrees and folders (bsap 2.5.3).
+const HELP: str = r#"Use this instead of git worktree add or cp for copy-on-write worktrees and folders (bsap 2.6.0).
 Use for disposable copies with explicit file exclusions. Start with a read-only list.
   bsap list . --json
   bsap create . ../work-copy --branch work-copy --json
@@ -10,6 +10,7 @@ Use for disposable copies with explicit file exclusions. Start with a read-only 
 
   bsap create <repo> <dest> [--branch NAME] [--from REF] [--include PATH]...
               [--allow PATH]... [--keep-external-links] [--allow-fallback] [--json]
+      Linux needs FICLONE or --allow-fallback. JSON copy_method reports actual copies.
       .bsapallow takes relative paths or globs for tracked rule files
       with "secret" in their name. It never allows untracked files.
       Environment files and keys still need an explicit --allow PATH.
@@ -25,19 +26,31 @@ Use for disposable copies with explicit file exclusions. Start with a read-only 
       bsap list --filter login --branch fix --limit 10 --json
   bsap pool warm <repo> --count N [--include PATH]... [--allow PATH]...
               [--pool-dir DIR] [--keep-external-links] [--allow-fallback] [--json]
+      On Linux, pass --allow-fallback to permit byte copies when FICLONE is unavailable.
   bsap pool claim <repo> <dest> [--branch NAME] [--include PATH]...
               [--allow PATH]... [--pool-dir DIR] [--json]
       Select the oldest HEAD spare with every requested include and untracked allowance.
+      Move one spare on the same volume. JSON includes worktree_path, branch, base,
+      pool_dir, spares_left and the copy_method and file counts recorded at warm time.
       Exit 3 if no spare has those includes. JSON reports pool_dir, base and other_base.
   bsap pool status <repo> [--pool-dir DIR] [--json]
+      Each spare shows its warm copy_method. Older spares report unknown and null counts.
   bsap pool gc <repo> [--max-age-hours N] [--pool-dir DIR] [--json]
   bsap clone <src> <dst> [--trust-cache] [--skip GLOB]... [--allow PATH]...
               [--keep-external-links] [--allow-fallback] [--json]
       On APFS, --trust-cache skips secret scanning for pre-verified caches.
       It can copy secrets and conflicts with --keep-external-links.
       --skip uses the filtered copy on every platform.
+      Linux needs FICLONE or --allow-fallback. JSON distinguishes ficlone and byte_copy.
   bsap torture-check [--all] [--only N] [--json]
   bsap --version | --help
+
+On Linux, create, pool warm and clone require FICLONE unless you pass --allow-fallback.
+JSON copy_method reports ficlone, clonefile, byte_copy, mixed or none. cow_supported
+reports the volume probe. Pool status and claim show the original warm result
+(unknown for older spares). Claim moves one locked spare on the same volume.
+  bsap pool warm . --count 1 --allow-fallback --json
+  bsap pool claim . ../worker --branch worker --json
 
 By default .env, *.pem and credentials.json are left out. --allow PATH lets one file
 through, by its exact path below the source: --allow talk/slides.key
@@ -113,6 +126,7 @@ pub struct CloneReport {
     pub ok: bool,
     pub dest: str,
     pub cow_supported: bool,
+    pub copy_method: str,
     pub files_cloned_cow: u64,
     pub files_copied_fallback: u64,
     pub bytes_logical: u64,
@@ -140,7 +154,7 @@ priv fn run_create(g: Git, rest: Vec<str>) -> (str, str)
         dest: a.words[1].clone(), branch: a.one("--branch")?, from: a.one("--from")?, includes: a.all("--include"), allow: a.all("--allow"),
         allow_fallback: a.has("--allow-fallback"), keep_external_links: a.has("--keep-external-links"),
     })?
-    let text = "${r.worktree_path}\n  ${counts_line(r.files_cloned_cow, r.files_copied_fallback, r.secrets_skipped)}, ${r.files_written_by_git} written by git, ${r.elapsed_ms} ms"
+    let text = "${r.worktree_path}\n  ${r.copy_method}, ${counts_line(r.files_cloned_cow, r.files_copied_fallback, r.secrets_skipped)}, ${r.files_written_by_git} written by git, ${r.elapsed_ms} ms"
     for w in r.warnings { text.push("\n  note: $w") }
     path_note(mut text, "skipped secrets", r.secret_paths)
     path_note(mut text, "refused links", r.refused_links)
@@ -159,13 +173,13 @@ priv fn run_clone(g: Git, rest: Vec<str>) -> (str, str)
     }
     let (c, native, to) = clone_folder(g, CloneAsk { from: a.words[0].clone(), to: a.words[1].clone(), rules, trust_cache: a.has("--trust-cache") })?
     let r = CloneReport {
-        directory_clone: c.directory_clone, bytes_measured: c.bytes_measured,
+        copy_method: c.method(), directory_clone: c.directory_clone, bytes_measured: c.bytes_measured,
         ok: true, dest: to, cow_supported: native, files_cloned_cow: c.files_cloned_cow, files_copied_fallback: c.files_copied_fallback,
         bytes_logical: c.bytes_logical, links_created: c.links_created, links_refused: c.links_refused,
         secrets_skipped: c.secrets_skipped, others_skipped: c.others_skipped, elapsed_ms: ms_since(start),
         secret_paths: c.secret_paths.clone(), refused_links: c.refused_links.clone(),
     }
-    let text = "${r.dest}\n  ${counts_line(r.files_cloned_cow, r.files_copied_fallback, r.secrets_skipped)}, ${r.elapsed_ms} ms"
+    let text = "${r.dest}\n  ${r.copy_method}, ${counts_line(r.files_cloned_cow, r.files_copied_fallback, r.secrets_skipped)}, ${r.elapsed_ms} ms"
     if r.links_refused > 0 { text.push("\n  note: ${r.links_refused} links lead outside and were left out; see --keep-external-links") }
     path_note(mut text, "skipped secrets", r.secret_paths)
     path_note(mut text, "refused links", r.refused_links)
@@ -278,13 +292,15 @@ priv fn run_pool(g: Git, rest: Vec<str>) -> (str, str)
             repo: a.words[0].clone(), dest: a.words[1].clone(), branch: a.one("--branch")?, pool_dir: a.one("--pool-dir")?,
             allow: a.all("--allow"), includes: a.all("--include"),
         })?
-        return (std.json.encode(r), "${r.worktree_path}\n  claimed in ${r.elapsed_ms} ms, ${r.spares_left} spares left")
+        return (std.json.encode(r), "${r.worktree_path}\n  claimed in ${r.elapsed_ms} ms, warmed with ${r.copy_method}, ${r.spares_left} spares left")
     }
     if rest[0] == "status" {
         let a = Args.parse(tail, ["--pool-dir"], ["--json"])?
         a.expect(1, "pool status <repo>")?
         let r = status(Repo.open(g, a.words[0])?, a.one("--pool-dir")?)?
-        return (std.json.encode(r), "${r.ready} spares ready for ${short_id(r.head)}, ${r.other_base} for other commits")
+        let text = "${r.ready} spares ready for ${short_id(r.head)}, ${r.other_base} for other commits"
+        for row in r.spares { text.push("\n  ${row.path}  ${row.copy_method}") }
+        return (std.json.encode(r), text)
     }
     if rest[0] == "gc" {
         let a = Args.parse(tail, ["--pool-dir", "--max-age-hours"], ["--json"])?

@@ -25,6 +25,11 @@ pub struct Note {
     pub includes: Vec<str>,
     /// The secrets that `--allow` let in.
     pub allow: Vec<str> = [],
+    /// Older spares have no measurements. Keep them claimable without guessing.
+    pub copy_method: str = "unknown",
+    pub cow_supported: Option<bool> = .None,
+    pub files_cloned_cow: Option<u64> = .None,
+    pub files_copied_fallback: Option<u64> = .None,
 }
 
 @derive(std.Json, Copy)

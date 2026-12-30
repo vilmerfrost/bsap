@@ -45,7 +45,7 @@ priv fn check_outside(source: std.sys.Stat, beside: str) needs { std.sys.Fs } fa
 // Directory cloning duplicates links, including ones pointing outside. Inspect
 // the private result before publish. Trust only waives secret-name checks on
 // plain entries. No per-file stat is needed for a trusted cache on APFS.
-priv fn inspect_directory(dir: std.os.DirFd, root: str, prefix: str, rules: CopyRules, trusted: bool, staged: bool, mut count: CopyCount) -> bool
+priv fn inspect_directory(dir: std.os.DirFd, root: str, prefix: str, rules: CopyFilter, trusted: bool, staged: bool, mut count: CopyCount) -> bool
     needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno }
 {
     let cursor = std.os.DirCursor.new()
@@ -76,7 +76,7 @@ priv fn inspect_directory(dir: std.os.DirFd, root: str, prefix: str, rules: Copy
                 }
             },
             10 => {
-                if rules.into_worktree { return false }
+                if rules.options.into_worktree { return false }
                 let .Ok(target) = try std.sys.Fs.read_link("$root/$rel") else { return false }
                 if target.starts_with("/") || !(judge_link(root, rel, target, rules) is .Keep) { return false }
                 count.links_created += 1
@@ -88,39 +88,30 @@ priv fn inspect_directory(dir: std.os.DirFd, root: str, prefix: str, rules: Copy
     true
 }
 
-priv fn try_directory(from: str, stage: str, leaf: str, rules: CopyRules, trusted: bool, mut created: bool) -> Option<CopyCount>
-    needs { std.os.Libc, bcow.CowSys, std.sys.Fs } fails { std.os.Errno }
+// A directory operation can only target a fresh child in our private staging tree.
+// Include checks use repository-relative paths. Includes with links always use the walker.
+priv fn inspect_tree(path: str, prefix: str, rules: CopyFilter, trusted: bool, staged: bool, mut count: CopyCount) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno }
 {
-    let source = open_folder(from)?
-    defer std.os.DirFd.close_quiet(move source)
-    let parent = open_folder(stage)?
-    defer std.os.DirFd.close_quiet(move parent)
-    if !trusted && !inspect_directory(source, from, "", rules, false, false, mut CopyCount {})? { return .None }
-    if std.os.target() is .MacOs {
-        provide { std.mem.Arena } {
-            let name = std.ffi.CStr.from_str(leaf) catch { _ => fail std.os.Errno { code: std.os.EINVAL } }
-            let _ = bcow.CowSys.clone_at(source.raw_fd(), parent.raw_fd(), name)?
-        }
-        created = true
-    } else { return .None }
-    // A concurrent writer could have added a fenced name after the first pass.
-    let result = parent.open_dir_at_nofollow(leaf)?
-    defer std.os.DirFd.close_quiet(move result)
-    let count = CopyCount { directory_clone: true, bytes_measured: !trusted }
-    if !inspect_directory(result, "$stage/$leaf", "", rules, trusted, true, mut count)? { return .None }
-    .Some(count)
+    let dir = open_folder(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    inspect_directory(dir, path, prefix, rules, trusted, staged, mut count)?
 }
 
-/// Leave filtering and unsupported directory operations to the existing bcow path.
-priv fn directory_copy(from: str, stage: str, leaf: str, rules: CopyRules, trusted: bool) -> Option<CopyCount>
-    needs { std.os.Libc, bcow.CowSys, std.sys.Fs } fails { BsapError }
+priv fn directory_copy(from: str, dest: str, prefix: str, rules: CopyFilter, trusted: bool) -> Option<CopyCount>
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.tasks.Tasks } fails { BsapError }
 {
-    // Only the per-file walk can limit an allowance to one name of a hard-linked file.
-    if !(std.os.target() is .MacOs) || !rules.skip.is_empty() || !rules.allow.is_empty() || !one_volume(from, stage) { return .None }
-    // A volume may support regular-file clones only. Failure of the tree
-    // operation never grants permission to fall back to copying bytes.
-    let created = false
-    let copied = try_directory(from, stage, leaf, rules, trusted, mut created) ?? .None
-    if copied is .None && created { wipe("$stage/$leaf")? }
-    copied
+    // A bulk walk cannot check inode identities against the queue of fenced aliases.
+    if !(std.os.target() is .MacOs) || !rules.options.skip.is_empty() || !rules.options.allow.is_empty() || !one_volume(from, std.path.parent(dest) ?? ".") { return .None }
+    if !trusted && !(inspect_tree(from, prefix, rules, false, false, mut CopyCount {}) ?? false) { return .None }
+    if present(dest) { return .None }
+    let result = try bcow.clone_dir_fast(from, dest, false)
+    // Only a native clone preserves links. Discard partial walks and reapply all
+    // filtering and fallback rules on pinned descriptors when cloning fails.
+    if result is .Ok(.Native) {
+        let count = CopyCount { directory_clone: true, bytes_measured: !trusted }
+        if inspect_tree(dest, prefix, rules, trusted, true, mut count) ?? false { return .Some(count) }
+    }
+    if !(result is .Err(.AlreadyExists)) && present(dest) { wipe(dest)? }
+    .None
 }

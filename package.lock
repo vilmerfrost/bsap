@@ -3,26 +3,26 @@ Lock {
     LockedDep {
       name: "bcow"
       url: "https://github.com/vilmerfrost/bcow.git"
-      version: "0.1.0"
-      commit: "aa6dc9384a54d14578baeac2a9197cfb1d3430e1"
-      hash: "blake3:d9cbd2b70d2fbafb5f79c16fc694bb4aa3fd9b2ec95e726bce63e9c9b95b2012"
-      caps: [.Fs]
+      version: "0.2.0"
+      commit: "8f9941e24b2b6d015471f9a9fcbdf1a6aeda8602"
+      hash: "blake3:d8a4fae62862eabe0ba738b601359e7ea73fae217bee8b2350da57fc5feaedb7"
+      caps: [.Fs, .Scheduler]
       allow_ffi: true
     }
     LockedDep {
       name: "bsafe"
       url: "https://github.com/vilmerfrost/bsafe.git"
-      version: "0.1.0"
-      commit: "bd21c96f58007b7b8d8dda26775241bd849f531b"
-      hash: "blake3:d48adef95198c10bfe761948d36d2b4eb18a66d29fb807f44e765f7ff6803c01"
+      version: "0.2.0"
+      commit: "839f35092bdcdc82355c5e0a6dfef49075e0d879"
+      hash: "blake3:9d464c81b2f71f41425df3921042b5918ec428874eb86a61149217fcec29339a"
       caps: [.Fs]
     }
     LockedDep {
       name: "btelemetry"
       url: "https://github.com/vilmerfrost/btelemetry.git"
-      version: "0.1.0"
-      commit: "eadbecc12be38da4d1345de07addf2e2ac8194b0"
-      hash: "blake3:5df061bf00a73b18fa103480f5fa588d71dc8ff92755dec900181ebfd92446e6"
+      version: "0.2.0"
+      commit: "ad4e056526c23d89d77528fbc64b3ecd3861dc85"
+      hash: "blake3:9022d96ada220e4405ae14e95d9109ef26a84186173f3b484b9279ee3513284c"
       caps: [.Clock, .Env, .Fs]
       allow_ffi: true
     }

@@ -1,11 +1,16 @@
-# CLAUDE.md: `bsap` v2.5.3
+# CLAUDE.md: `bsap` v2.6.0
 
-Build with Blood 0.0.26. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
+Build with Blood 0.0.28. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
 On APFS, `clone` scans the source and checks the staged directory clone before publishing. Only `--trust-cache` skips scanning ordinary names. Check links even then. `--allow PATH`, `--skip GLOB` and Linux use the filtered per-file path. New APFS include directories use checked directory clones. Fall back for links or fenced names.
+Prepare one `bsafe.fence.CompiledFence` per operation. Keep literal skips in a set. Check skipped names and hard-link aliases without allowances.
+Use `bcow.clone_dir_fast` only for private APFS staging. Accept only a checked native result. Compare the filtered walker with `bcow.clone_tree` on a private link-free fixture.
 Pin parent directories for batches of siblings. Check aliases under fenced and skipped folders when hard links are queued.
 Keep relative Git pointers only inside the copy. Count only sparse files left after reapply. Preserve read-only directories and support forced removal.
 Show up to three secret and link paths per category in text. Keep successful setup cleanup local. GC releases the claim lock before deleting trees.
+Preserve the 64 KiB fallback buffer after hashing. GC must leave empty staging directories alone.
+`cow_supported` describes capability. `copy_method` comes from measured file counts. Persist these before publishing.
+Pool status and claim return warm measurements or `unknown` with null counts for old spares. Keep the claim lock through the staging rename.
 Only `create` reads `.bsapallow`. Git supplies matching tracked rule files from the commit. Keep these exceptions out of includes and the pool.
 
 `bsap list [repo]` defaults to the current checkout. Try `bsap list --filter login --branch fix --limit 10 --json`.
@@ -26,5 +31,5 @@ A merged linked branch has a tip reachable from the primary HEAD, including a ba
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, `provide { std.sys.Host }` in `main.blood` and tests only, functions of 450 lines or less.
 3. Gate: `blood check && blood lint && blood test`, a release build, `./bsap torture-check --all` (`22/22`), then
    `bsynth scan --repo . --json`. No findings.
-4. `bcow`, `bsafe` and `btelemetry` are `.Git` dependencies at fixed commits. After a change of `rev` run `blood pkg lock` and update README.md.
+4. `bcow`, `bsafe` and `btelemetry` are pinned 0.2.0 Git dependencies. Grant `bcow` `.Fs`, `.Scheduler` and FFI. After a change of `rev` run `blood pkg update` and update README.md.
 5. [README.md](README.md) changes with the behavior, in the same commit.
