@@ -106,11 +106,11 @@ List reports `ttl_remaining` in milliseconds (null without a TTL) and `expired`.
 Pruning is explicit. It skips locked, missing, permanent and main checkouts. Pruning keeps each branch.
 A dry run exits 0 and separates `would_remove` from `would_refuse`. Live pruning processes every candidate.
 It lists `removed` and `refused`, explains refusals in `diagnostics` and exits 4 if any path was refused.
-Local changes, including ignored files, require `--force`. Even with force, a registered worktree inside
-an expired checkout prevents removal of its parent. The diagnostic names the nested path.
+Local changes, including ignored files, require `--force`. Both `remove` and `prune-expired` refuse to delete
+a checkout that contains another registered worktree, even with `--force`. The diagnostic names the nested path.
 `remove --delete-branch` requires the local tip to be reachable from the primary HEAD.
 `--force` permits discarding changes and unmerged commits. Protection ignores case and covers `main`, `master`,
-`HEAD`, the primary HEAD target (including bare repositories) and branches checked out or being rebased elsewhere.
+`HEAD`, the primary HEAD target (including bare repositories using files or reftable) and branches checked out or being rebased elsewhere.
 A detached HEAD is refused. A moved tip survives.
 
 ## Reusable snapshots and shared directories
@@ -138,6 +138,9 @@ are refused. Regular files get isolated copies. Use `--allow-fallback` for volum
 The versioned interpreter must live outside the source checkout, its Git metadata and the venv.
 Verified `bin/python*` links and the Python 3.14 `bin/𝜋thon` alias use the installed interpreter so its relative libraries load.
 Treat that shared interpreter as read-only. Files such as `pyvenv.cfg` and packages under `site-packages` are private.
+Only `--share-venv` accepts `cacert.pem` under `site-packages/`, including pip's vendored certifi bundle.
+Both the source and staged copy must be regular UTF-8 files of at most 4 MiB with PEM certificate delimiters
+and no `PRIVATE KEY` marker. Other fenced PEM files still cause exit 4.
 Before publication, bsap starts the cloned `bin/python` with `-I -S -B -c "import sys"`.
 A failed start or a five-second timeout discards the staged checkout and exits 4.
 Use the checkout's `bin/python` directly. Activation scripts and entry points can still contain absolute source paths.
@@ -359,7 +362,7 @@ saves disk space, and the pool saves the waiting. On an APFS volume of its own a
 `./bsap torture-check --all` runs the built program against real repositories, processes and disk images. A check that
 cannot run counts as failed. On Linux, set `TMPDIR` to a directory on a quiet, dedicated filesystem
 with reflinks enabled, such as Btrfs or XFS. The disk check compares volume-wide `df` readings, so
-other writes can distort the result. Checks 28 and 31 need `python3` with `venv`. The refusal and fallback checks also need writable `/dev/shm`.
+other writes can distort the result. Checks 28 and 31 need `python3` with `venv`. Check 31 also needs pip bundled with venv. The refusal and fallback checks also need writable `/dev/shm`.
 
 1. Native clones, no byte copies
 2. Strict mode on a volume without clones
@@ -391,11 +394,11 @@ other writes can distort the result. Checks 28 and 31 need `python3` with `venv`
 27. Merged, unmerged, protected and multiply checked out branches
 28. Cold miss, warm hit, in-place mutation isolation, incompatible venv and snapshot expiry
 29. Mixed-case protected, active and rebasing branch names
-30. Bare repository with a symbolic HEAD pointing to trunk
-31. Real Python venv links, checkout prefixes and isolated package writes
+30. Bare trunk protection with files and reftable (skip reftable only when Git lacks `--ref-format`)
+31. Default pip venv, interpreter links, isolated packages, CA bundles and private key refusal
 32. Interpreter startup failure and cleanup before publication
 33. Mixed clean and dirty expiry decisions in previews, JSON, text and handles
-34. Nested checkout and unsaved data preserved during forced expiry
+34. Nested checkout and unsaved data preserved during forced expiry and direct removal
 
 ## Dependencies
 

@@ -42,11 +42,11 @@ const NAMES: [str; 34] = [
     "merged branch deletion",
     "snapshot and shared cache isolation",
     "case aliases and rebase branches",
-    "bare symbolic HEAD",
-    "relocatable venv interpreter links",
+    "bare files and reftable HEAD",
+    "default pip venv, interpreter links and CA bundles",
     "failed interpreter startup",
     "mixed expiry decisions",
-    "nested worktree survives forced expiry",
+    "nested worktree survives forced expiry and removal",
 ]
 
 priv fn check_native(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {

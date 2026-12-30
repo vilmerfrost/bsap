@@ -6,19 +6,24 @@ Use `bsap run DEST --timeout 2m -- CMD ARGS` to inherit both output streams and 
 Keep every argument after `--` literal. Close child stdin. A missing directory exits 4 and a timeout exits 124. A JSON receipt follows child stdout.
 Store `--ttl` creation and expiry in the registration's `bsap.json` in epoch milliseconds.
 Filter `list --expired-only` before the limit. Use `prune-expired --dry-run` before deletion.
-Skip main, spares, stale and locked rows. Refuse dirty trees unless forced. Always protect nested registrations.
+Skip main, spares, stale and locked rows. Refuse dirty trees unless forced. Protect nested registrations in both `remove` and `prune-expired`, even with `--force`.
 Preview `would_remove` and `would_refuse` separately. Report all `removed` and `refused` paths and exit 4 on live refusals.
 For `remove --delete-branch`, hold the branch lock, check ancestry against the primary HEAD,
 then delete only the verified tip. Always protect main, master, HEAD, the primary symbolic HEAD target
 (including bare repositories), other checkouts and rebase head names. Compare all these names without regard to case.
+Resolve symbolic HEAD through Git in the common directory. A reftable HEAD file holds a placeholder.
 
 Keep reusable `pool seed`, `pool status` and `pool prune` snapshots separate from single-use spares.
 Key acquisition by commit and parsed rules. Restore only approved paths and keep Git refresh and execute checks.
 `create --from-pool` falls back to the normal checkout. For `--share-cache` and `--share-venv`,
 isolate mutable files before publication. Keep validated bin/python links to a trusted external installation.
+Only `--share-venv` may copy `cacert.pem` below `site-packages/`. Check source and staged files with pinned reads.
+Require UTF-8, at most 4 MiB, certificate delimiters and no `PRIVATE KEY` marker.
 Probe the staged interpreter with isolated startup and no site hooks. Discard the checkout on startup failure.
 Use `--handle` for compact bsafe receipts. Doctor reports pool health, expiry and stale registrations.
 Checks 25–34 cover these paths and report cold and warm times. Checks 28 and 31 need python3 with venv.
+Check 30 skips reftable only on Git without `--ref-format`. Check 31 needs default pip seeding.
+Check 34 verifies nested checkout protection during forced pruning and direct removal.
 
 Build with Blood 0.0.28. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 

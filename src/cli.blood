@@ -27,6 +27,7 @@ Use for disposable copies with explicit file exclusions. Start with a read-only 
       --force discards local changes but preserves nested registered checkouts.
   bsap remove <worktree> [--delete-branch] [--force] [--json|--handle]
       Keep the branch by default. Deletion requires a merged branch unless forced.
+      Even with --force, refuse to remove a worktree that contains another registered worktree.
       Protect main, master, HEAD, the primary HEAD target and checked out or rebasing branches regardless of case.
   bsap doctor [directory] [--json]
       Check Git, snapshots, expired checkouts, stale registrations and native cloning. Use --allow-fallback if the probe fails.

@@ -475,6 +475,7 @@ pub fn remove(g: Git, path: str, force: bool) -> RemoveReport
     let identity = try { std.sys.Fs.lstat(repo.top)?.file_id() } catch { std.sys.IoError { path: at, kind } => fail io_failure("inspect", at, kind) }
     let _ = sweep(repo.common)?
     let branch = (g.ask(repo.top, ["symbolic-ref", "--short", "-q", "HEAD"])? ?? "").trim().clone()
+    let _ = checked_registrations(g, repo.common, repo.top)?
     let args: Vec<str> = ["worktree", "remove"]
     if force { args.push("--force") }
     args.push("--")

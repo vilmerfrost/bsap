@@ -67,12 +67,27 @@ priv fn protected_branch(name: str) -> bool {
     key.is_empty() || key == "main" || key == "master" || key == "head"
 }
 
+// A reftable HEAD file is a placeholder. Ask the common Git directory,
+// never the linked checkout whose branch is about to be removed.
+priv fn primary_branch(g: Git, common: str) -> str needs { std.sys.Fs, std.sys.Process } fails { BsapError } {
+    match try g.ask(common, ["--git-dir", common.clone(), "symbolic-ref", "-q", "HEAD"]) {
+        .Ok(.Some(head)) => return head.trim().clone(),
+        .Ok(.None) => return "",
+        .Err(_) => {},
+    }
+    let head = std.sys.Fs.read_text("$common/HEAD") catch { _ => fail .BadDest { why: "cannot read primary HEAD" } }
+    if head.starts_with("ref:") {
+        let target = head[4..].trim().clone()
+        if target.starts_with("refs/heads/") && target != "refs/heads/.invalid" { return target }
+    }
+    fail .BadDest { why: "cannot verify primary HEAD" }
+}
+
 // Git omits a bare HEAD from porcelain and detaches HEAD during a rebase.
 // Check the registrations themselves, including those with missing checkouts.
-priv fn guard_branch(common: str, name: str) needs { std.sys.Fs } fails { BsapError } {
+priv fn guard_branch(g: Git, common: str, name: str) needs { std.sys.Fs, std.sys.Process } fails { BsapError } {
     let target = "refs/heads/${folded(name)}"
-    let head = std.sys.Fs.read_text("$common/HEAD") catch { _ => fail .BadDest { why: "cannot read primary HEAD" } }
-    if head.starts_with("ref:") && folded(head[4..].trim()) == target {
+    if folded(primary_branch(g, common)?) == target {
         fail .BadDest { why: "refusing to delete primary HEAD branch $name" }
     }
     let admins: Vec<str> = [common.clone()]
@@ -108,7 +123,7 @@ priv fn delete_checkout(g: Git, path: str, force: bool) -> RemoveReport
         fail .BadDest { why: "refusing to delete a protected branch or detached HEAD" }
     }
     let name = branch[11..].clone()
-    guard_branch(repo.common, name)?
+    guard_branch(g, repo.common, name)?
     let key = folded(name)
     let refuse = BsapError.BranchTaken { branch: name.clone(), why: "is not uniquely checked out here" }
     let owned = false
@@ -122,7 +137,7 @@ priv fn delete_checkout(g: Git, path: str, force: bool) -> RemoveReport
         fail .BadDest { why: "branch $name is not merged into the primary HEAD" }
     }
     let result = remove(g, path, force)?
-    guard_branch(repo.common, name)?
+    guard_branch(g, repo.common, name)?
     for row in worktree_rows(g, repo.common)? { if folded(row.branch) == key { fail refuse.clone() } }
     // A concurrent commit must survive even a forced removal.
     let _ = g.run(repo.common, ["update-ref", "--no-deref", "-d", branch, repo.head.clone()])?
@@ -150,23 +165,31 @@ priv struct PruneReport {
     diagnostics: Vec<str> = [], exit: u8 = 0, error: str = "", message: str = "",
 }
 
-// Re-read all registrations for each decision. Locked, permanent and stale
-// children are still boundaries, even though they are not prune candidates.
+// Locked, permanent and stale registrations also protect a nested checkout.
+priv fn checked_registrations(g: Git, common: str, path: str) -> Vec<WorktreeRow>
+    needs { std.sys.Fs, std.sys.Process } fails { BsapError }
+{
+    let rows = worktree_rows(g, common)?
+    for row in rows {
+        if row.path == path { continue }
+        let other = std.sys.Fs.resolve(row.path) ?? row.path.clone()
+        if other.starts_with("$path/") || row.path.starts_with("$path/") {
+            fail .BadDest { why: "contains registered worktree ${row.path}" }
+        }
+    }
+    rows
+}
+
 priv fn prune_one(g: Git, repo: Repo, path: str, now: u64, force: bool, dry: bool)
     needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { BsapError }
 {
     let current = Repo.open(g, path)?
     if current.common != repo.common || current.top != path { fail .BadDest { why: "worktree changed before pruning" } }
     let eligible = false
-    for row in move worktree_rows(g, repo.common)? {
+    for row in move checked_registrations(g, repo.common, path)? {
         if row.path == path {
             checkout_state(repo, mut row, now)
             eligible = row.expired && !row.stale && !row.locked && row.canonical_path == path
-        } else {
-            let other = std.sys.Fs.resolve(row.path) ?? row.path.clone()
-            if other.starts_with("$path/") || row.path.starts_with("$path/") {
-                fail .BadDest { why: "contains registered worktree ${row.path}" }
-            }
         }
     }
     if !eligible { fail .BadDest { why: "registration or expiry changed before pruning" } }

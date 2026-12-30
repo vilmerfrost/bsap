@@ -35,14 +35,26 @@ priv fn check_bare_head(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } f
     let _ = lab.g(bare, ["worktree", "add", tree.clone(), "trunk"])?
     let _ = lab.bsap(["remove", tree.clone(), "--delete-branch"], 4)?
     need(present(tree) && lab.g(bare, ["rev-parse", "refs/heads/trunk"])? == lab.g(repo, ["rev-parse", "HEAD"])?, "bare trunk lost")?
-    "bare HEAD and trunk checkout survived"
+    let table = "${lab.root}/table"
+    let nt = "${lab.root}/nt"
+    if (try lab.git.run(repo, ["clone", "--bare", "--ref-format=reftable", ".", table.clone()])) is .Err(e) {
+        let why = e.message()
+        if why.contains("unknown option") && why.contains("ref-format") {
+            return "bare files HEAD survived (reftable skipped: Git lacks --ref-format)"
+        }
+        fail Flaw { why }
+    }
+    let _ = lab.g(table, ["worktree", "add", nt.clone(), "trunk"])?
+    let refused = lab.bsap(["remove", nt.clone(), "--delete-branch"], 4)?
+    need(refused.contains("primary HEAD") && present(nt) && lab.g(table, ["rev-parse", "refs/heads/trunk"])? == lab.g(repo, ["rev-parse", "HEAD"])?, "bare reftable trunk lost")?
+    "bare files and reftable HEAD and trunk checkouts survived"
 }
 
 priv fn check_venv_links(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
     let repo = lab.sample("source", 1)?
     let a = "${lab.root}/a"
     let b = "${lab.root}/b"
-    let _ = lab.tool("python3", ["-m", "venv", "--without-pip", "--symlinks", "$repo/.venv"])?
+    let _ = lab.tool("python3", ["-m", "venv", "$repo/.venv"])?
     // Exercise the Python 3.14 alias even on earlier installations.
     if !present("$repo/.venv/bin/𝜋thon") { link("python3", "$repo/.venv/bin/𝜋thon")? }
     let source = "$repo/.venv/bin/python"
@@ -50,10 +62,19 @@ priv fn check_venv_links(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } 
     need(!target.is_empty(), "expected a symlinked Python")?
     let site = lab.tool(source, ["-c", "import sysconfig; print(sysconfig.get_path('purelib'))"])?.trim().clone()
     need(site.starts_with("$repo/.venv/"), "package path outside the venv")?
+    need(present("$site/pip"), "default venv is missing pip")?
+    // Some distributions remove pip's vendored bundle. Exercise standalone certifi too.
+    let bundle = "$site/certifi/cacert.pem"
+    let cert = "-----BEGIN CERTIFICATE-----\nY2E=\n-----END CERTIFICATE-----\n"
+    put(bundle, cert)?
     let package = "${site[repo.len()..]}/isolated.txt"
     put("$repo$package", "original")?
     for path in [a.clone(), b.clone()] {
-        let _ = lab.bsap(["create", repo.clone(), path.clone(), "--share-venv", ".venv", "--allow-fallback"], 0)?
+        let args: Vec<str> = ["create", repo.clone(), path.clone(), "--share-venv", ".venv"]
+        if std.os.target() is .Linux { args.push("--allow-fallback") }
+        let _ = lab.bsap(args, 0)?
+        let _ = lab.tool("$path/.venv/bin/python", ["-c", "1"])?
+        need(get("$path${bundle[repo.len()..]}")? == cert, "CA bundle not preserved")?
         let python = "$path/.venv/bin/python"
         need((std.sys.Fs.read_link(python) ?? "") == target, "interpreter link was replaced")?
         need((std.sys.Fs.resolve("$path/.venv/bin/𝜋thon") ?? "") == (std.sys.Fs.resolve(source) ?? ""), "broken interpreter alias")?
@@ -61,7 +82,17 @@ priv fn check_venv_links(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } 
     }
     scribble("$b$package", "X")?
     need(get("$b$package")? == "Xriginal" && get("$a$package")? == "original" && get("$repo$package")? == "original", "package write leaked")?
-    "two real interpreter prefixes and isolated site-packages"
+    let bad = "${lab.root}/refused"
+    let cache = lab.bsap(["create", repo.clone(), bad.clone(), "--share-cache", ".venv/lib", "--allow-fallback"], 4)?
+    need(cache.contains("cacert.pem") && !present(bad), "CA exception leaked into ordinary caches")?
+    let key = "-----BEGIN PRIVATE KEY-----\n"
+    put("$site/server_key.pem", key)?
+    let args: Vec<str> = ["create", repo.clone(), bad.clone(), "--share-venv", ".venv", "--allow-fallback"]
+    need(lab.bsap(args, 4)?.contains("server_key.pem") && !present(bad), "private key accepted")?
+    move_to("$site/server_key.pem", "${lab.root}/key")?
+    put(bundle, "$cert$key")?
+    need(lab.bsap(args, 4)?.contains("cacert.pem") && !present(bad), "key in a CA bundle accepted")?
+    "default pip venv starts with isolated packages and refuses private keys"
 }
 
 priv fn check_venv_failure(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
@@ -114,6 +145,8 @@ priv fn check_nested_expiry(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs
     let live = lab.bsap(["prune-expired", repo.clone(), "--force"], 4)?
     need(read_json<PruneReport>(preview)?.would_refuse == [outer.clone()] && preview.contains(inner), "missing nested preview")?
     need(read_json<PruneReport>(live)?.refused == [outer.clone()] && live.contains(inner), "missing nested diagnostic")?
+    let direct = lab.bsap(["remove", outer.clone(), "--force"], 4)?
+    need(direct.contains(inner) && present("$inner/.git"), "forced remove missed nested registration")?
     need(get("$inner/unsaved")? == "precious" && present("$outer/.git"), "nested checkout damaged")?
-    "forced prune preserved nested checkout and unsaved data"
+    "forced prune and remove preserved nested checkout and unsaved data"
 }

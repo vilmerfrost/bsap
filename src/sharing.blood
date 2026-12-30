@@ -47,12 +47,23 @@ priv fn interpreter(root: str) -> str needs { std.sys.Fs } fails { BsapError } {
     expected
 }
 
-priv struct CacheScan { links: Vec<(str, str)>, binaries: Vec<str>, files: Vec<(str, u32)> }
+// Only the conventional CA bundle name gets an exact-path exception.
+// Pin and inspect both copies so a source change cannot publish a private key.
+priv fn public_bundle(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    if !rel.ends_with("/cacert.pem") || !(rel.starts_with("site-packages/") || rel.contains("/site-packages/")) { return false }
+    let .Ok(file) = try bsafe.pinned.read_file_safe(policy([rel.clone()]), root, rel, 4 * 1024 * 1024) else { return false }
+    if file.rel != rel { return false }
+    let .Ok(text) = try std.text.from_utf8(file.bytes) else { return false }
+    text.contains("-----BEGIN CERTIFICATE-----") && text.contains("-----END CERTIFICATE-----") &&
+        !std.text.ascii_upper_str(text).contains("PRIVATE KEY")
+}
+
+priv struct CacheScan { links: Vec<(str, str)>, binaries: Vec<str>, bundles: Vec<str>, files: Vec<(str, u32)> }
 
 priv fn scan_cache(root: str, prefix: str, binary: str, rules: CopyFilter) -> CacheScan
     needs { std.sys.Fs } fails { BsapError }
 {
-    let scan = CacheScan { links: [], binaries: [], files: [] }
+    let scan = CacheScan { links: [], binaries: [], bundles: [], files: [] }
     let dirs: Vec<str> = [""]
     while !dirs.is_empty() {
         let part = dirs.pop() ?? ""
@@ -61,11 +72,14 @@ priv fn scan_cache(root: str, prefix: str, binary: str, rules: CopyFilter) -> Ca
         for item in listing.entries {
             let rel = "$part${item.name}"
             let name = "$prefix/$rel"
-            if item.name == ".git" || rules.strict(name) is .Some(_) || rules.strict(rel) is .Some(_) {
-                fail .Fenced { path: name, reason: "unsafe cache entry" }
-            }
             let path = "$root/$rel"
             let info = std.sys.Fs.lstat(path) catch { _ => fail verification_error(name, "cache changed") }
+            if item.name == ".git" || rules.strict(name) is .Some(_) || rules.strict(rel) is .Some(_) {
+                if binary.is_empty() || !(info.kind is .File) || info.nlink != 1 || !public_bundle(root, rel) {
+                    fail .Fenced { path: name, reason: "unsafe cache entry" }
+                }
+                scan.bundles.push(rel.clone())
+            }
             match info.kind {
                 .Dir => dirs.push("$rel/"),
                 .File => {
@@ -150,6 +164,9 @@ priv fn share_directory(repo: Repo, tree: str, asked: str, venv: bool, fallback:
         count.links_created += 1
     }
     if venv {
+        for rel in scan.bundles {
+            if !public_bundle(dest, rel) { fail .Fenced { path: "$prefix/$rel", reason: "unsafe staged CA bundle" } }
+        }
         for rel in scan.binaries {
             if (std.sys.Fs.resolve("$dest/$rel") ?? "") != binary { fail venv_error() }
         }
