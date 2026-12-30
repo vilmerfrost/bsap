@@ -10,7 +10,9 @@ priv fn run_doctor(g: Git, rest: Vec<str>) -> (str, str)
     if !a.words.is_empty() { a.expect(1, "doctor [directory] [--json]")? }
     let path = if a.words.is_empty() { "." } else { a.words[0].clone() }
     let directory = std.sys.Fs.resolve(path) catch { _ => fail .MissingPath { path } }
-    if !((try std.sys.Fs.stat(directory)) is .Ok(info) && info.kind is .Dir) { fail .Usage { why: "expected a directory at `$path`" } }
+    let result = try std.sys.Fs.stat(directory)
+    if result is .Err(std.sys.IoError { path: _, kind: .NotFound }) { fail .MissingPath { path } }
+    if !(result is .Ok(info) && info.kind is .Dir) { fail .Usage { why: "expected a directory at `$path`" } }
     let git = g.run(directory, ["--version"])?.trim().clone()
     let native_method = if std.os.target() is .Linux { "FICLONE" } else { "clonefile" }
     let cow_supported = bcow.probe_cow_support(directory)

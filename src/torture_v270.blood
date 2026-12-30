@@ -2,6 +2,8 @@ namespace bsap
 
 priv fn check_create_preflight(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
     let repo = lab.sample("preflight", 3)?
+    let absent = read_json<ErrorReport>(lab.bsap(["doctor", "$repo/missing"], 1)?)?
+    need(absent.error == "missing_path" && absent.exit == 1, "wrong error for missing doctor directory")?
     let parent = "${lab.root}/new"
     let dest = "$parent/deep/tree"
     let missing = read_json<ErrorReport>(lab.bsap(["create", repo.clone(), dest.clone()], 2)?)?
@@ -35,9 +37,14 @@ priv fn check_create_preflight(lab: Lab) -> str needs { std.sys.Process, std.sys
         need((stat.mode.to_u32() & 73) == 73, "missing execute bits on $name")?
     }
     let other = "${lab.root}/other/deep/work"
-    let _ = lab.bsap(["create", repo, other.clone(), "--parents"], 0)?
+    let _ = lab.g(repo, ["config", "core.fileMode", "false"])?
+    let _ = lab.tool("chmod", ["+x", "$repo/src/part0/file0.txt"])?
+    let _ = lab.tool("chmod", ["-x", "$repo/run"])?
+    let fixed = read_json<CreateReport>(lab.bsap(["create", repo, other.clone(), "--parents"], 0)?)?
+    need(fixed.files_written_by_git == 2 && fixed.executable_modes_matched, "Git did not restore both modes")?
+    need(lab.g(other, ["-c", "core.fileMode=true", "diff-files", "--name-only"])?.is_empty(), "mode drift after create")?
     lab.is_clean(other)?
-    "5 early refusals, both parent flags, 5 files and execute bits verified"
+    "missing doctor path, 5 early refusals, both parent flags, 5 files verified and both mode changes repaired"
 }
 
 priv fn check_active_list(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
@@ -68,6 +75,39 @@ priv fn check_active_list(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs }
         need(help.status == (std.sys.Exit.Code { code: 0 }) && help.out.contains("bsap $cmd") && help.out.contains("APFS") && help.out.contains("ext4"), "help for $cmd")?
     }
     "5 worktrees including prunable and locked missing, active counts, compact view and scoped help"
+}
+
+test "doctor distinguishes a missing path from an existing file" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-doctor")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = "${tmp.path()}/absent"
+        let g = Git.load()
+        let result = try run_doctor(g, [path.clone()])
+        assert result is .Err(e) && e.exit_status() == 1 && e.code() == "missing_path"
+        put(path, "file")?
+        assert (try run_doctor(g, [path])) is .Err(.Usage { .. })
+    }
+}
+
+test "create repairs mode drift with core.fileMode false without editing the source" {
+    provide { std.sys.Host, std.os.Libc, bcow.CowSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-mode")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let lab = Lab.open(root)?
+        let dir = lab.sample("from", 1)?
+        let file = "src/part0/file0.txt"
+        let _ = lab.g(dir, ["config", "core.fileMode", "false"])?
+        let _ = lab.tool("chmod", ["+x", "$dir/$file"])?
+        let repo = Repo.open(lab.git, dir)?
+        let dest = "$root/to"
+        let report = create(lab.git, repo, CreateAsk { dest: dest.clone(), allow_fallback: true })?
+        assert report.files_written_by_git == 1 && report.executable_modes_matched
+        assert (std.sys.Fs.lstat("$dest/$file")?.mode.to_u32() & 64) == 0
+        assert (std.sys.Fs.lstat("$dir/$file")?.mode.to_u32() & 64) != 0
+        assert lab.g(dir, ["config", "--get", "core.fileMode"])?.trim() == "false"
+    }
 }
 
 test "post-clone verification rejects a changed mode, missing file or extra file" {

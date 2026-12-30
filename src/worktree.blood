@@ -209,8 +209,13 @@ priv fn finish_tree(g: Git, tree: str, plan: TreePlan, sparse: bool) -> Vec<str>
     let _ = g.ask(tree, ["update-index", "-q", "--refresh"])?
     if sparse { let _ = g.run(tree, ["sparse-checkout", "reapply"])? }
     hide_secrets(g, tree, plan.secrets)?
-    let wrong = [path.clone() for path in nul_parts(g.run(tree, ["diff-files", "--name-only", "-z"])?) if !plan.submodules.contains(path)]
-    if !wrong.is_empty() || plan.submodules.len() > 0 { let _ = g.run(tree, ["checkout-index", "-f", "-a", "-u", "-q"])? }
+    // Both commands must check the owner execute bit. Otherwise checkout-index
+    // can skip a mode-only change even when diff-files reports it.
+    let diff = g.run(tree, ["-c", "core.fileMode=true", "diff-files", "--name-only", "-z"])?
+    let wrong = [path.clone() for path in nul_parts(diff) if !plan.submodules.contains(path)]
+    if !wrong.is_empty() || plan.submodules.len() > 0 {
+        let _ = g.run(tree, ["-c", "core.fileMode=true", "checkout-index", "-f", "-a", "-u", "-q"])?
+    }
     for path in plan.secrets {
         if present("$tree/$path") { fail .Fenced { path: path.clone(), reason: "git wrote a tracked secret; git 2.36 or newer is needed" } }
     }

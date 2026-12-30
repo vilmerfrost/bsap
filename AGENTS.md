@@ -31,8 +31,10 @@ and `mtime_ts` (directory modification time in Unix seconds, null when unavailab
 Use `bsap create . ../jobs/red/tree -p --branch lane/red --progress --json` to create missing parents.
 Without `--parents` (`-p`), a missing parent exits 2. A bad base or taken branch fails before directory creation.
 Use `--from REF` without `--branch` for a detached checkout of an existing branch. Progress goes to stderr.
-Before publication, compare regular files and execute bits with the final Git index and included source files.
-`bsap doctor [directory]` probes Git and native cloning. macOS APFS uses clonefile. Linux needs FICLONE.
+Before publication, `create` restores the committed owner execute bit even when `core.fileMode=false`.
+It verifies regular files and execute bits against the final Git index and included source files.
+`bsap doctor [directory]` probes Git and native cloning. A missing path exits 1 (`missing_path`).
+An existing file exits 2 (`usage`). macOS APFS uses clonefile. Linux needs FICLONE.
 On ext4 without reflinks, choose `--allow-fallback` to permit byte copies.
 
 Unknown, incomplete or repeated list options exit 2. Use `bsap list --help` or `bsap pool claim --help` for command syntax.
