@@ -1,0 +1,37 @@
+namespace bsap
+
+priv fn verification_error(path: str, why: str) -> BsapError {
+    .Io { step: "verify", path: path.clone(), why: why.clone() }
+}
+
+// Git records only the owner execute bit. Includes must retain all three.
+// Count staged regular files independently after checkout and sparse reapply.
+priv fn verify_files(tree: str, entries: Vec<Tracked>, included: Vec<(str, u32)>) -> u64
+    needs { std.sys.Fs } fails { BsapError }
+{
+    let expected = Map.new<str, (u32, u32)>()
+    for entry in entries {
+        if entry.mode.starts_with("100") {
+            expected.insert(entry.path.clone(), (64, if entry.mode == "100755" { 64 } else { 0 }))
+        }
+    }
+    for (name, bits) in included { expected.insert(name.clone(), (73, bits)) }
+    let total = expected.len()
+    let dirs: Vec<str> = [""]
+    while !dirs.is_empty() {
+        let prefix = dirs.pop() ?? ""
+        let listing = std.sys.Fs.list_lossless("$tree/$prefix") catch { _ => fail verification_error(prefix, "cannot list directory") }
+        if !listing.invalid.is_empty() { fail verification_error(prefix, "unexpected filename") }
+        for item in listing.entries {
+            if prefix.is_empty() && item.name == ".git" { continue }
+            let name = "$prefix${item.name}"
+            if item.kind is .Dir { dirs.push("$name/"); continue }
+            if item.kind is .Symlink { continue }
+            let .Some((mask, bits)) = expected.remove(name) else { fail verification_error(name, "unexpected file") }
+            let info = std.sys.Fs.lstat("$tree/$name") catch { _ => fail verification_error(name, "missing file") }
+            if !(info.kind is .File) || (info.mode.to_u32() & mask) != bits { fail verification_error(name, "executable mode mismatch") }
+        }
+    }
+    if expected.len() != 0 { fail verification_error(tree, "${expected.len()} of $total regular files missing") }
+    total
+}

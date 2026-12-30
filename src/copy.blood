@@ -20,6 +20,9 @@ pub struct CopyRules {
 }
 
 pub struct CopyCount {
+    // Includes are absent from Git's index. Keep their source execute bits for the final walk.
+    included: Vec<(str, u32)> = [],
+    cow_saved_bytes: u64 = 0,
     pub directory_clone: bool = false,
     pub bytes_measured: bool = true,
     pub files_cloned_cow: u64 = 0,
@@ -45,7 +48,7 @@ pub fn CopyCount.method(c: CopyCount) -> str {
 }
 
 pub fn CopyCount.file(mut c: CopyCount, native: bool, size: u64) {
-    if native { c.files_cloned_cow += 1 } else { c.files_copied_fallback += 1 }
+    if native { c.files_cloned_cow += 1; c.cow_saved_bytes += size } else { c.files_copied_fallback += 1 }
     c.bytes_logical += size
 }
 
@@ -340,7 +343,7 @@ priv fn foreign_pointer(root: str, rel: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv struct Pending { rel: str, id: Option<std.sys.FileId>, oid: str = "" }
+priv struct Pending { rel: str, id: Option<std.sys.FileId>, execute: u32 = 0, oid: str = "" }
 
 priv struct Walk {
     folders: Vec<str>,
@@ -406,7 +409,7 @@ priv fn visit(root: str, move rel: str, dest: str, rules: CopyFilter, mut walk: 
         if !rules.options.allow.contains(rel) { walk.has_links = true }
         else if rules.hidden(rel) && seen.file_id() is .Some(id) { let _ = walk.secrets.insert(id) }
     }
-    walk.files.push(Pending { id: seen.file_id(), rel: move rel })
+    walk.files.push(Pending { id: seen.file_id(), execute: seen.mode.to_u32() & 73, rel: move rel })
 }
 
 priv fn set_mode(folder: str, mode: u32) needs { std.os.Libc } fails { BsapError } {
@@ -447,7 +450,10 @@ priv fn copy_fenced(root: str, start: str, dest: str, rules: CopyFilter, mut cou
     for i in 0..files.len() {
         let rel = files[i].rel.clone()
         match done[i].outcome {
-            .Done { native, size } => count.file(native, size),
+            .Done { native, size } => {
+                count.file(native, size)
+                if rules.options.into_worktree { count.included.push((rel, files[i].execute)) }
+            },
             .Secret => count.secret(rel),
             .Taken => if !rules.options.into_worktree { fail .DestExists { path: rel } },
             .Moved { why } => fail .Io { step: "clone", path: rel, why: why.clone() },

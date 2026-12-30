@@ -12,7 +12,7 @@ pub struct CheckRow { pub number: u64, pub name: str, pub passed: bool, pub deta
 @derive(std.Json)
 pub struct TortureReport { pub ok: bool, pub passed: u64, pub total: u64, pub checks: Vec<CheckRow> }
 
-const NAMES: [str; 22] = [
+const NAMES: [str; 24] = [
     "native copy-on-write clones",
     "strict mode never fakes a clone",
     "edits stay on their side",
@@ -35,6 +35,8 @@ const NAMES: [str; 22] = [
     "sparse counts and read-only includes",
     "mixed spare selection and batch cleanup",
     "agent output and bare worktrees",
+    "parent creation, branch preflight and file verification",
+    "active lanes and locked worktrees",
 ]
 
 priv fn check_native(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
@@ -59,6 +61,8 @@ priv fn strict_on(lab: Lab, place: str) -> str needs { std.sys.Fs, std.sys.Proce
     let e = read_json<ErrorReport>(lab.bsap(["clone", "$repo/src", "$place/copy"], 5)?)?
     need(e.error == "cow_unsupported", "wrong error: ${e.error}")?
     let _ = lab.bsap(["create", repo.clone(), "$place/tree", "--branch", "strict"], 5)?
+    let _ = lab.bsap(["create", repo.clone(), "$place/parents/deep/tree", "--parents"], 5)?
+    need(!present("$place/parents"), "failed create left new parent directories")?
     // Source and destination on the same volume, so that only the missing clone support is left as a reason.
     put("$place/here/a.txt", "a")?
     let _ = lab.bsap(["clone", "$place/here", "$place/there"], 5)?
@@ -239,7 +243,8 @@ priv fn check_crash(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process, std.os
         after_crash(lab, repo, dest, step, trees)?
         trees += 1
         count += 1
-        // The same command works afterwards, with the same branch.
+        // At ready the branch already exists. Recover detached at its tip.
+        if step == "ready" { let _ = lab.bsap(args, 4)?; args[3] = "--from" }
         if step != "published" { let _ = lab.bsap(args, 0)?; lab.is_clean(dest)? }
     }
     for step in ["claimed", "ready", "published"] {
@@ -342,15 +347,19 @@ priv fn check_names(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails
     need(kept == sorted, "names changed on the way")?
     for name in odd { need(get("$dest/$name")? == name, "`$name` holds other bytes")? }
     lab.is_clean(dest)?
-    // Two tracked names that a volume without case takes for one: the same outcome as git's own worktree.
+    // A case-insensitive volume cannot materialize both names. Refuse an incomplete checkout.
     let blob = lab.g(repo, ["rev-parse", "HEAD:UPPER.TXT"])?.trim().clone()
     let _ = lab.g(repo, ["update-index", "--add", "--cacheinfo", "100644,$blob,upper.txt"])?
     let _ = lab.g(repo, ["commit", "-q", "-m", "twins"])?
-    let _ = lab.bsap(["create", repo.clone(), "${lab.root}/twins-bsap"], 0)?
-    let _ = lab.g(repo, ["worktree", "add", "-q", "--detach", "${lab.root}/twins-git"])?
-    let ours = lab.g("${lab.root}/twins-bsap", ["status", "--porcelain"])?
-    need(ours == lab.g("${lab.root}/twins-git", ["status", "--porcelain"])?, "names that differ in case gave another state than git: $ours")?
-    "${odd.len()} names came through byte for byte; names that differ only in case end as with git"
+    let twins = "${lab.root}/twins-bsap"
+    if present("$repo/upper.txt") {
+        let err = read_json<ErrorReport>(lab.bsap(["create", repo.clone(), twins.clone()], 1)?)?
+        need(err.message.contains("verify") && !present(twins), "published a collapsed pair of files")?
+    } else {
+        let _ = lab.bsap(["create", repo.clone(), twins.clone()], 0)?
+        lab.is_clean(twins)?
+    }
+    "${odd.len()} names came through byte for byte, no incomplete case twins published"
 }
 
 priv fn check_filters(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
@@ -465,7 +474,7 @@ priv fn refusals_on(lab: Lab, place: str) -> str needs { std.sys.Fs, std.sys.Pro
     let taken = "${lab.root}/taken"
     put("$taken/keep.txt", "keep")?
     let cases: [(Vec<str>, u8, str); 9] = [
-        (["create", repo.clone(), "${lab.root}/no/such/place"], 1, "missing_path"),
+        (["create", repo.clone(), "${lab.root}/no/such/place"], 2, "usage"),
         (["create", "${lab.root}/no-repo", "${lab.root}/x"], 1, "missing_path"),
         (["create", taken.clone(), "${lab.root}/x"], 1, "not_a_repo"),
         (["create", repo.clone(), taken.clone()], 4, "dest_exists"),
@@ -605,6 +614,8 @@ priv fn run_check(lab: Lab, number: u64) -> str needs { std.sys.Fs, std.sys.Proc
         20 => check_sparse_include(lab)?,
         21 => check_pool_selection(lab)?,
         22 => check_agent_cli(lab)?,
+        23 => check_create_preflight(lab)?,
+        24 => check_active_list(lab)?,
         _ => fail Flaw { why: "there is no check $number" },
     }
 }

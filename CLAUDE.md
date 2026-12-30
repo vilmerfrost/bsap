@@ -1,4 +1,4 @@
-# CLAUDE.md: `bsap` v2.6.0
+# CLAUDE.md: `bsap` v2.7.0
 
 Build with Blood 0.0.28. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
@@ -18,7 +18,23 @@ Match the parsed rules at warm, status and claim. Legacy spares match only empty
 `--filter` searches the path, branch or primary checkout name. `--branch` searches only branch names.
 Both match case-insensitive substrings. Branch globs such as `'topic/*'` keep Git's pattern rules.
 Use `--stale`, `--merged` and `--kind main|worktree|spare` together or separately. All filters apply before the positive limit in Git order.
-JSON includes the primary `repo` path and `head` commit even for an empty selection. It reports `total` matches and `shown` rows, with `count` as an alias for `shown`.
+JSON includes the primary `repo` path and `head` commit even for an empty selection.
+Use `bsap list --active-only --branch 'lane/*' --locked --compact` for one line per live locked checkout.
+Use `--unlocked` for the other lock state. `--lane red` selects `red`, `lane/red` and branches under `lane/red/`.
+Git lock state and liveness are independent. A missing, prunable or invalid linked checkout is stale even when locked.
+JSON counts `total` after the branch, lane, lock, kind, search, stale and merge filters. Then `--active-only` removes
+`skipped_stale` entries. The limit removes `coverage.omitted` more. The rest are `shown` (also `count`).
+`coverage.scanned` counts all Git rows. `coverage.excluded` counts all filter exclusions.
+Rows include `path`, `canonical_path`, `branch`, `head`, `is_main`, `is_locked`, `is_prunable`, `is_active`
+and `mtime_ts` (directory modification time in Unix seconds, null when unavailable).
+
+Use `bsap create . ../jobs/red/tree -p --branch lane/red --progress --json` to create missing parents.
+Without `--parents` (`-p`), a missing parent exits 2. A bad base or taken branch fails before directory creation.
+Use `--from REF` without `--branch` for a detached checkout of an existing branch. Progress goes to stderr.
+Before publication, compare regular files and execute bits with the final Git index and included source files.
+`bsap doctor [directory]` probes Git and native cloning. macOS APFS uses clonefile. Linux needs FICLONE.
+On ext4 without reflinks, choose `--allow-fallback` to permit byte copies.
+
 Unknown, incomplete or repeated list options exit 2. Use `bsap list --help` or `bsap pool claim --help` for command syntax.
 Usage errors give a one-line help hint on stderr. JSON errors stay on stdout. A `branch_taken` error includes `branch`, `reason` and `hint`.
 A `pool_empty` error includes `base`, `pool_dir`, `other_base` and `hint`. A claim selects the oldest HEAD spare with every requested
@@ -30,7 +46,7 @@ A merged linked branch has a tip reachable from the primary HEAD, including a ba
 1. **Rule #1:** run `blood guide`, `blood guide std`, `blood guide packages`, `blood guide list` and `blood show <symbol>` before you write
    Blood code. Never guess Rust or Zig syntax.
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, `provide { std.sys.Host }` in `main.blood` and tests only, functions of 450 lines or less.
-3. Gate: `blood check && blood lint && blood test`, a release build, `./bsap torture-check --all` (`22/22`), then
+3. Gate: `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test`, a release build, `./bsap torture-check --all` (`24/24`), then
    `bsynth scan --repo . --json`. No findings.
-4. `bcow`, `bsafe` and `btelemetry` are pinned 0.2.0 Git dependencies. Grant `bcow` `.Fs`, `.Scheduler` and FFI. After a change of `rev` run `blood pkg update` and update README.md.
+4. Pin `bcow` at 0.2.0 and `bsafe` and `btelemetry` at 0.3.0. Grant `bcow` `.Fs`, `.Scheduler` and FFI. After a change of `rev` run `blood pkg update` and update README.md.
 5. [README.md](README.md) changes with the behavior, in the same commit.

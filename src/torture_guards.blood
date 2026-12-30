@@ -85,7 +85,7 @@ priv fn check_branch_races(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process 
         branch_race(lab, repo, "claimed-$round", claim, claim)?
     }
     for round in 0..CREATE_ROUNDS {
-        let _ = lab.g(repo, ["branch", "created-$round"])?
+        // Both creates must race to make a new branch.
         branch_race(lab, repo, "created-$round", create, create)?
     }
     // A branch that nobody has made yet, wanted by both commands.
@@ -96,7 +96,8 @@ priv fn check_branch_races(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process 
     // A process that dies with the lock in its hands does not block the next one.
     let dead = "${lab.root}/dead"
     lab.crash(["create", repo.clone(), dead.clone(), "--branch", "after-crash"], "ready")?
-    let _ = lab.bsap(["create", repo, dead.clone(), "--branch", "after-crash"], 0)?
+    let _ = lab.bsap(["create", repo.clone(), dead.clone(), "--branch", "after-crash"], 4)?
+    let _ = lab.bsap(["create", repo, dead.clone(), "--branch", "recovered", "--from", "after-crash"], 0)?
     lab.is_clean(dead)?
     "$CLAIM_ROUNDS races of 2 claims, $CREATE_ROUNDS of 2 creates and $MIXED_ROUNDS of a claim and a create for one branch: 1 winner each, 0 branches in two worktrees; the lock of a killed process was free"
 }

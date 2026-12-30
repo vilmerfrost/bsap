@@ -1,4 +1,4 @@
-# bsap v2.6.0
+# bsap v2.7.0
 
 ## Quick start for agents
 
@@ -12,7 +12,23 @@ Use plain `bsap clone` for a checked copy. Reserve `--trust-cache` for a depende
 `--filter` searches the path, branch or primary checkout name. `--branch` searches only branch names.
 Both match case-insensitive substrings. Branch globs such as `'topic/*'` keep Git's pattern rules.
 Use `--stale`, `--merged` and `--kind main|worktree|spare` together or separately. All filters apply before the positive limit in Git order.
-JSON includes the primary `repo` path and `head` commit even for an empty selection. It reports `total` matches and `shown` rows, with `count` as an alias for `shown`.
+JSON includes the primary `repo` path and `head` commit even for an empty selection.
+Use `bsap list --active-only --branch 'lane/*' --locked --compact` for one line per live locked checkout.
+Use `--unlocked` for the other lock state. `--lane red` selects `red`, `lane/red` and branches under `lane/red/`.
+Git lock state and liveness are independent. A missing, prunable or invalid linked checkout is stale even when locked.
+JSON counts `total` after the branch, lane, lock, kind, search, stale and merge filters. Then `--active-only` removes
+`skipped_stale` entries. The limit removes `coverage.omitted` more. The rest are `shown` (also `count`).
+`coverage.scanned` counts all Git rows. `coverage.excluded` counts all filter exclusions.
+Rows include `path`, `canonical_path`, `branch`, `head`, `is_main`, `is_locked`, `is_prunable`, `is_active`
+and `mtime_ts` (directory modification time in Unix seconds, null when unavailable).
+
+Use `bsap create . ../jobs/red/tree -p --branch lane/red --progress --json` to create missing parents.
+Without `--parents` (`-p`), a missing parent exits 2. A bad base or taken branch fails before directory creation.
+Use `--from REF` without `--branch` for a detached checkout of an existing branch. Progress goes to stderr.
+Before publication, compare regular files and execute bits with the final Git index and included source files.
+`bsap doctor [directory]` probes Git and native cloning. macOS APFS uses clonefile. Linux needs FICLONE.
+On ext4 without reflinks, choose `--allow-fallback` to permit byte copies.
+
 Unknown, incomplete or repeated list options exit 2. Use `bsap list --help` or `bsap pool claim --help` for command syntax.
 Usage errors give a one-line help hint on stderr. JSON errors stay on stdout. A `branch_taken` error includes `branch`, `reason` and `hint`.
 A `pool_empty` error includes `base`, `pool_dir`, `other_base` and `hint`. A claim selects the oldest HEAD spare with every requested
@@ -45,7 +61,7 @@ bsap clone fixtures /tmp/run-1/fixtures
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.2.0](https://github.com/vilmerfrost/btelemetry/tree/ad4e056526c23d89d77528fbc64b3ecd3861dc85).
+The CLI uses [btelemetry 0.3.0](https://github.com/vilmerfrost/btelemetry/tree/7413c5be3e5b10a1e6b2d0ff9198384b9e3df95c).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each invocation logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
@@ -73,15 +89,16 @@ Every command takes `--json`. An unknown option is an error.
 
 | Command | What it does |
 |---|---|
-| `create <repo> <dest> [--branch NAME] [--from REF] [--include PATH]... [--allow PATH]...` | Makes a worktree |
+| `create <repo> <dest> [--parents] [--progress] [--branch NAME] [--from REF] [--include PATH]... [--allow PATH]...` | Makes a worktree |
 | `remove <worktree> [--force]` | Removes a linked worktree, keeps its branch. Git refuses one with changes unless `--force` |
-| `list [repo] [--filter TEXT] [--branch TEXT] [--stale] [--merged] [--kind KIND] [--limit N]` | Filter and count main, linked and spare worktrees |
+| `list [repo] [--filter TEXT] [--branch TEXT] [--lane SLUG] [--locked\|--unlocked] [--compact] [--stale\|--active-only] [--merged] [--kind KIND] [--limit N]` | Filter and count main, linked and spare worktrees |
 | `pool warm <repo> --count N [--include PATH]... [--allow PATH]...` | Fills the pool up to `N` spares matching `HEAD`, `.bsapallow`, includes and allowed files |
 | `pool claim <repo> <dest> [--branch NAME] [--include PATH]... [--allow PATH]...` | Hands over one spare |
 | `pool status <repo>` | Spares that are ready, have different rules or belong to other commits |
 | `pool gc <repo> [--max-age-hours N]` | Removes what crashed runs left and spares of that age (default 168 hours) |
 | `clone <src> <dst> [--trust-cache] [--skip GLOB]... [--allow PATH]...` | Clones a folder without Git |
-| `torture-check [--all] [--only N]` | The 22 checks below |
+| `doctor [directory]` | Check Git and test native cloning with temporary files |
+| `torture-check [--all] [--only N]` | The 24 checks below |
 
 `create`, `pool warm` and `clone` also take `--allow-fallback` and `--keep-external-links`. The `pool` commands take
 `--pool-dir`; the default is `bsap-pool` in the shared `.git` folder.
@@ -99,6 +116,14 @@ With `--json` every error includes `{"ok":false,"error":"<code>","message":"..."
 
 `create --json` reports `files_cloned_cow`, `files_copied_fallback`, `files_written_by_git`, `secrets_skipped`, `elapsed_ms`,
 `cow_supported`, `worktree_path`, `branch` and `base`, and names up to 50 skipped secrets and refused links.
+The `root_identity` object gives canonical `source` and `destination` paths. `copy_mode` is `apfs_cow`,
+`ficlone_cow`, `regular_copy`, `mixed` or `none`. `bytes_logical` counts retained file copies, excluding
+Git writes. `cow_saved_bytes` counts the logical bytes copied by native clones, an estimate of bytes
+that avoided a byte copy. Physical block allocation can differ.
+`files_verified` counts regular files, including Git writes. A successful checkout reports
+`file_count_matched` and `executable_modes_matched`. Git tracks the owner execute bit.
+Included files retain all three execute bits. Missing files, unexpected regular files, collapsed
+case variants or changed execute bits stop publication.
 The text reports for `clone` and `create` show up to three paths per category. Only paths appear in the notes.
 
 ### Linux guests and copy reports
@@ -128,8 +153,10 @@ A successful claim also reports `pool_dir`, `worktree_path`, `branch`, `base` an
 
 - **Tracked files** come as clones when the source has the bytes of the commit. Git writes the rest: files you have edited,
   files missing in the source, symbolic links, and every file with a `filter` attribute such as Git LFS.
-- **Branch.** `--branch` makes a branch without upstream at `--from` or `HEAD`, or checks out an existing one that no
-  worktree has. Without `--branch` the worktree has a detached `HEAD`.
+- **Branch.** `create --branch NAME` requires a new name. It starts at `--from REF` or `HEAD` without an upstream.
+  `pool claim` can reuse an idle branch at the spare's commit. Omit `--branch` for a detached checkout.
+- **Parents.** `create -p` resolves the existing prefix and opens each new directory without following links.
+  On ordinary failure it removes only empty parents it created that still have the same file identity.
 - **`--include`** copies ignored files or folders from the source as they are now. Naming a secret itself is refused.
 - **Tracked secrets** are left out and marked `skip-worktree`, so `git status` stays clean. Use `--allow` to get one, or later
   in the worktree: `git update-index --no-skip-worktree -- PATH && git checkout -- PATH`.
@@ -231,7 +258,7 @@ Warm and claim inspect the current commit's folder. Garbage collection moves exp
 folder and releases the claim lock before deleting their Git metadata and files. Only recovery needs to scan all registrations.
 When pruning empty commit folders, `pool gc` leaves hidden staging folders alone so pending claims can finish.
 
-With `--branch`, `create` and `claim` also hold one branch lock for the whole repository, from the first look at the branch until
+With `--branch`, `create` and `claim` also hold one branch lock for the whole repository, from the final branch check until
 the worktree is in place. The others wait up to 30 seconds and then find the branch taken. The kernel drops the lock when its
 process ends, so a crash leaves no stale lock. Git itself does not know this lock: `git worktree add` can still race with `bsap`.
 
@@ -239,7 +266,7 @@ A repository lock serializes Git worktree registration so concurrent creates can
 
 After a crash the next `create`, `claim`, `remove` or `gc` in that repository cleans up; `clone` does so for its destination
 folder. A lock file held by the running process tells a live setup from a dead one. If the process died after the rename,
-the worktree is complete and only its lock is taken off. A branch made just before a crash can stay; the same command uses it again.
+the worktree is complete and only its lock is taken off. A branch made just before a crash can remain. Recover with `create --from NAME` or choose a new branch.
 
 ## Speed
 
@@ -292,16 +319,18 @@ other writes can distort the result. The refusal and fallback checks also need w
 20. Sparse clone counts, read-only dependency directories and forced removal
 21. Mixed spares, multiple include requirements, untracked allowances and garbage collection that preserves staging folders
 22. Missing spares, bare repositories, structured errors, scoped help and example paths
+23. Parent creation, early branch and base refusals, copy measurements, progress and executable files
+24. Active and stale counts, lane boundaries, lock filters, compact rows and platform help
 
 ## Dependencies
 
-`package.lock` pins the hash of each Git dependency. All three packages are at 0.2.0. `bsafe` receives `.Fs`. `bcow` receives `.Fs`, `.Scheduler` and FFI for parallel clones.
+`package.lock` pins the hash of each Git dependency. `bcow` stays at 0.2.0. `bsafe` and `btelemetry` use 0.3.0. `bsafe` receives `.Fs`. `bcow` receives `.Fs`, `.Scheduler` and FFI for parallel clones.
 
 | Package | Commit | For |
 |---|---|---|
 | `bcow` | `8f9941e24b2b6d015471f9a9fcbdf1a6aeda8602` | File clones and the macOS directory syscall (`allow_ffi: true`) |
-| `bsafe` | `839f35092bdcdc82355c5e0a6dfef49075e0d879` | The names of secrets, and paths without links |
-| `btelemetry` | `ad4e056526c23d89d77528fbc64b3ecd3861dc85` | Local CLI metrics and peak RSS |
+| `bsafe` | `c8af70e396b0876317fa2bc334c0d1095e1dc877` | The names of secrets, and paths without links |
+| `btelemetry` | `7413c5be3e5b10a1e6b2d0ff9198384b9e3df95c` | Local CLI metrics and peak RSS |
 
 To build from other places, change `url` in `package.blood` and run `blood pkg update`.
 

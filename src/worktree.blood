@@ -7,7 +7,9 @@ pub struct CreateAsk {
     pub dest: str,
     /// Empty for a detached HEAD.
     pub branch: str = "",
-    /// Empty for HEAD, or for the tip of `branch` when that exists.
+    pub parents: bool = false,
+    pub progress: bool = false,
+    /// Empty for HEAD.
     pub from: str = "",
     pub includes: Vec<str> = [],
     /// Files that pass although their name is fenced: exact paths from the top of the repository.
@@ -19,7 +21,16 @@ pub struct CreateAsk {
 }
 
 @derive(std.Json)
+pub struct RootIdentity { pub source: str, pub destination: str }
+
+@derive(std.Json)
 pub struct CreateReport {
+    pub root_identity: RootIdentity,
+    pub copy_mode: str,
+    pub cow_saved_bytes: u64,
+    pub files_verified: u64,
+    pub file_count_matched: bool,
+    pub executable_modes_matched: bool,
     pub ok: bool,
     pub worktree_path: str,
     pub branch: str,
@@ -95,12 +106,21 @@ pub fn drop_branch(g: Git, repo: Repo, branch: str, base: str) -> bool needs { s
 
 /// The commit to start from. Fails early for a branch that cannot be used.
 priv fn choose_base(g: Git, repo: Repo, ask: CreateAsk) -> str needs { std.sys.Process } fails { BsapError } {
-    let asked: Option<str> = if ask.from.is_empty() { .None } else { .Some(repo.commit(g, ask.from)?) }
-    if ask.branch.is_empty() { return asked ?? repo.head.clone() }
-    valid_branch(g, repo, ask.branch)?
-    let .Some(tip) = branch_tip(g, repo, ask.branch)? else { return asked ?? repo.head.clone() }
-    let base = asked ?? tip.clone()
-    claim_existing(g, repo, ask.branch, tip, base)?
+    let base = if ask.from.is_empty() { repo.head.clone() } else { repo.commit(g, ask.from)? }
+    let branch = ask.branch.clone()
+    if branch.is_empty() { return base }
+    valid_branch(g, repo, branch)?
+    if branch == "HEAD" { fail .Usage { why: "HEAD is not a valid branch name" } }
+    for row in worktree_rows(g, repo.top)? {
+        if row.branch == branch { fail .BranchTaken { branch, why: "is checked out in `${row.path}`" } }
+    }
+    let names = g.run(repo.top, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"])?
+    for name in names.lines() {
+        if name == branch { fail .BranchTaken { branch, why: "already exists" } }
+        if name.starts_with("$branch/") || branch.starts_with("$name/") {
+            fail .BranchTaken { branch, why: "conflicts with existing branch `$name`" }
+        }
+    }
     base
 }
 
@@ -269,7 +289,7 @@ priv fn restrict_sparse(g: Git, tree: str, mut plan: TreePlan) needs { std.sys.P
 
 /// Registers the worktree and fills it, all inside the staging folder.
 priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Setup, rules: CopyFilter, patterns: Vec<str>) -> Built
-    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { BsapError }
 {
     let native = can_clone(repo.top, setup.dir)
     if !native && !ask.allow_fallback { fail .Unsupported { why: "no clones from the repository to `${ask.dest}`" } }
@@ -284,6 +304,7 @@ priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Set
     let plan = plan_tree(g, repo, tree, rules, patterns)?
     let count = CopyCount {}
     if sparse { restrict_sparse(g, tree, mut plan) }
+    if ask.progress { std.sys.Stdio.eprintln("bsap: cloning ${plan.clone.len()} tracked candidates") }
     let cloned = clone_tracked(repo, tree, plan, rules)?
     g.step("cloned")
     let paths = [file.path.clone() for file in plan.clone]
@@ -305,11 +326,15 @@ priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Set
             if directory_copy("${repo.top}/$path", "$tree/$path", path, rules, false)? is .Some(extra) {
                 count.files_cloned_cow += extra.files_cloned_cow
                 count.bytes_logical += extra.bytes_logical
+                count.cow_saved_bytes += extra.cow_saved_bytes
+                for item in move extra.included { count.included.push(move item) }
                 continue
             }
         }
         copy_fenced(repo.top, path, tree, rules, mut count)?
     }
+    if ask.progress { std.sys.Stdio.eprintln("bsap: verifying file count and executable modes") }
+    let verified = verify_files(tree, index_entries(g, tree)?, count.included)?
     let warnings = warnings_for(plan, count)
     // Persist only final counts, after Git's refresh and sparse reapply. Recovery
     // needs this note before publication, never during the private build.
@@ -319,7 +344,14 @@ priv fn build(g: Git, repo: Repo, ask: CreateAsk, to: str, base: str, setup: Set
         copy_method: count.method(), cow_supported: .Some(native), files_cloned_cow: .Some(count.files_cloned_cow),
         files_copied_fallback: .Some(count.files_copied_fallback),
     })?
+    let mode = match count.method() {
+        "clonefile" => "apfs_cow", "ficlone" => "ficlone_cow", "byte_copy" => "regular_copy",
+        "mixed" => "mixed", _ => "none",
+    }
     let report = CreateReport {
+        root_identity: RootIdentity { source: repo.top.clone(), destination: to.clone() },
+        files_verified: verified, file_count_matched: true, executable_modes_matched: true,
+        cow_saved_bytes: count.cow_saved_bytes, copy_mode: mode,
         copy_method: count.method(),
         ok: true, worktree_path: to.clone(), branch: ask.branch.clone(), base: base.clone(), cow_supported: native,
         files_cloned_cow: count.files_cloned_cow, files_copied_fallback: count.files_copied_fallback,
@@ -360,31 +392,33 @@ priv fn install_on_branch(g: Git, repo: Repo, r: Ready, base: str, to: str)
 {
     let turn = lock_branches(repo)?
     defer std.sys.Fs.Lock.release(move turn)
-    let made = take_branch(g, repo, r.branch, base)?
-    errdefer { if made { let _ = drop_branch(g, repo, r.branch, base) } }
+    if !take_branch(g, repo, r.branch, base)? { fail .BranchTaken { branch: r.branch.clone(), why: "already exists" } }
+    errdefer { if !present(to) || git_folder(repo.common, to) != .Some(r.folder.clone()) { let _ = drop_branch(g, repo, r.branch, base) } }
     install(g, r, to)?
 }
 
 /// Makes a worktree. The destination appears complete or not at all.
 pub fn create(g: Git, repo: Repo, ask: CreateAsk) -> CreateReport
-    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { BsapError }
 {
     create_with_patterns(g, repo, ask, repo_patterns(repo.top)?)?
 }
 
 // Warm validates once, even on a cache hit. Plan and record that same snapshot.
 priv fn create_with_patterns(g: Git, repo: Repo, ask: CreateAsk, patterns: Vec<str>) -> CreateReport
-    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { BsapError }
 {
     let start = std.perf.now_ns()
     let _ = sweep(repo.common)?
-    let to = fresh_path(ask.dest)?
     let rules = CopyRules {
         allow: ask.allow.clone(), allow_fallback: ask.allow_fallback, keep_external_links: ask.keep_external_links, into_worktree: true,
     }.prepare()
     check_includes(repo, ask.includes, rules)?
     let base = choose_base(g, repo, ask)?
     check_allows(g, repo, ask, base)?
+    let created: Vec<MadeParent> = []
+    errdefer unwind_parents(created)
+    let to = create_destination(ask.dest, ask.parents, mut created)?
     let common: Option<str> = .Some(repo.common.clone())
     let setup = Setup.plan(common, std.path.parent(to) ?? "/")?
     let fd = setup.start()?
@@ -444,8 +478,19 @@ priv fn primary_rows(g: Git, repo: Repo) -> Vec<WorktreeRow> needs { std.sys.Pro
     rows
 }
 
-priv fn check_missing(mut row: WorktreeRow) needs { std.sys.Fs } {
-    if row.kind != "main" && !row.missing && !present(row.path) { row.missing = true; row.stale = true }
+priv fn checkout_state(repo: Repo, mut row: WorktreeRow) needs { std.sys.Fs } {
+    row.is_main = row.kind == "main"
+    row.is_locked = row.locked
+    row.canonical_path = std.sys.Fs.resolve(row.path) ?? row.path.clone()
+    if (try std.sys.Fs.stat(row.path)) is .Ok(info) && info.kind is .Dir {
+        row.mtime_ts = .Some(info.modified.ns / 1_000_000_000)
+        if !row.is_main {
+            if git_folder(repo.common, row.path) is .Some(folder) {
+                if row.kind != "spare" { row.managed = present("$folder/bsap.json") }
+            } else { row.stale = true }
+        }
+    } else { row.missing = true; row.stale = true }
+    row.is_active = !row.stale
 }
 
 /// Ask Git about the distinct linked branches that survived the cheap filters.
@@ -462,20 +507,11 @@ priv fn mark_merged(g: Git, repo: Repo, head: str, mut rows: Vec<WorktreeRow>) n
     for i in 0..rows.len() { rows[i].merged = rows[i].kind != "main" && merged.contains(rows[i].branch) }
 }
 
-priv fn enrich(repo: Repo, mut rows: Vec<WorktreeRow>, checked: bool) needs { std.sys.Fs } {
-    for i in 0..rows.len() {
-        if rows[i].kind == "main" { continue }
-        if !checked { check_missing(mut rows[i]) }
-        if rows[i].missing || rows[i].kind == "spare" { continue }
-        if git_folder(repo.common, rows[i].path) is .Some(folder) { rows[i].managed = present("$folder/bsap.json") }
-    }
-}
-
 /// All worktrees, without the CLI's filters.
 pub fn list(g: Git, repo: Repo) -> Vec<WorktreeRow> needs { std.sys.Fs, std.sys.Process } fails { BsapError } {
     let rows = primary_rows(g, repo)?
     let head = if rows.is_empty() { repo.head.clone() } else { rows[0].head.clone() }
     mark_merged(g, repo, head, mut rows)?
-    enrich(repo, mut rows, false)
+    for i in 0..rows.len() { checkout_state(repo, mut rows[i]) }
     rows
 }

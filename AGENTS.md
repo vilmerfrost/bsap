@@ -1,4 +1,4 @@
-# AGENTS.md: `bsap` v2.6.0
+# AGENTS.md: `bsap` v2.7.0
 
 Build with Blood 0.0.28. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
@@ -18,7 +18,23 @@ Match the parsed rules at warm, status and claim. Legacy spares match only empty
 `--filter` searches the path, branch or primary checkout name. `--branch` searches only branch names.
 Both match case-insensitive substrings. Branch globs such as `'topic/*'` keep Git's pattern rules.
 Use `--stale`, `--merged` and `--kind main|worktree|spare` together or separately. All filters apply before the positive limit in Git order.
-JSON includes the primary `repo` path and `head` commit even for an empty selection. It reports `total` matches and `shown` rows, with `count` as an alias for `shown`.
+JSON includes the primary `repo` path and `head` commit even for an empty selection.
+Use `bsap list --active-only --branch 'lane/*' --locked --compact` for one line per live locked checkout.
+Use `--unlocked` for the other lock state. `--lane red` selects `red`, `lane/red` and branches under `lane/red/`.
+Git lock state and liveness are independent. A missing, prunable or invalid linked checkout is stale even when locked.
+JSON counts `total` after the branch, lane, lock, kind, search, stale and merge filters. Then `--active-only` removes
+`skipped_stale` entries. The limit removes `coverage.omitted` more. The rest are `shown` (also `count`).
+`coverage.scanned` counts all Git rows. `coverage.excluded` counts all filter exclusions.
+Rows include `path`, `canonical_path`, `branch`, `head`, `is_main`, `is_locked`, `is_prunable`, `is_active`
+and `mtime_ts` (directory modification time in Unix seconds, null when unavailable).
+
+Use `bsap create . ../jobs/red/tree -p --branch lane/red --progress --json` to create missing parents.
+Without `--parents` (`-p`), a missing parent exits 2. A bad base or taken branch fails before directory creation.
+Use `--from REF` without `--branch` for a detached checkout of an existing branch. Progress goes to stderr.
+Before publication, compare regular files and execute bits with the final Git index and included source files.
+`bsap doctor [directory]` probes Git and native cloning. macOS APFS uses clonefile. Linux needs FICLONE.
+On ext4 without reflinks, choose `--allow-fallback` to permit byte copies.
+
 Unknown, incomplete or repeated list options exit 2. Use `bsap list --help` or `bsap pool claim --help` for command syntax.
 Usage errors give a one-line help hint on stderr. JSON errors stay on stdout. A `branch_taken` error includes `branch`, `reason` and `hint`.
 A `pool_empty` error includes `base`, `pool_dir`, `other_base` and `hint`. A claim selects the oldest HEAD spare with every requested
@@ -42,11 +58,12 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 | `src/pool.blood` | `warm`, `claim`, `status`, `gc` |
 | `src/copy.blood`, `src/directory.blood` | The fenced copy, APFS directory clones and link checks |
 | `src/patterns.blood` | Root-relative config exceptions and skip globs |
-| `src/verify.blood` | Hashes clones and fills in the index |
+| `src/verify.blood`, `src/verify_files.blood` | Hash clones, seed the index and verify the staged checkout |
+| `src/destination.blood`, `src/doctor.blood` | Parent creation and rollback, Git and filesystem diagnostics |
 | `src/setup.blood` | Staging folders, their lock files and the cleanup after a crash |
 | `src/git.blood` | The only place that starts git |
 | `src/lab.blood`, `src/torture*.blood` | The torture suite |
-| `package.blood`, `package.lock` | Pinned 0.2.0 dependencies for `bcow` (`.Fs`, `.Scheduler`, FFI), `bsafe` (`.Fs`) and `btelemetry` (`.Clock`, `.Env`, `.Fs`, FFI) |
+| `package.blood`, `package.lock` | Pinned `bcow` 0.2.0 (`.Fs`, `.Scheduler`, FFI), `bsafe` 0.3.0 (`.Fs`) and `btelemetry` 0.3.0 (`.Clock`, `.Env`, `.Fs`, FFI) |
 
 ## Rules for changes
 
@@ -71,8 +88,8 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 ## Before you commit
 
 ```sh
-blood check && blood lint && blood test
-blood build --release -o ./bsap && ./bsap torture-check --all   # 22/22
+blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test
+blood build --release -o ./bsap && ./bsap torture-check --all   # 24/24
 bsynth scan --repo . --json                                    # 0 hazards
 ```
 

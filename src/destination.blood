@@ -1,0 +1,70 @@
+namespace bsap
+
+// Only remove empty directories that this call created, from the leaf up.
+// Never follow a replacement link or recursively delete a concurrent writer's files.
+priv struct MadeParent { folder: str, leaf: str, id: std.sys.FileId }
+
+priv fn unwind_parents(created: Vec<MadeParent>) needs { std.os.Libc } {
+    let n = created.len()
+    while n > 0 {
+        n -= 1
+        let one = created[n]
+        let .Ok(dir) = try open_folder(one.folder) else { break }
+        defer std.os.DirFd.close_quiet(move dir)
+        let .Ok(raw) = try dir.fstatat(one.leaf, std.os.AT_SYMLINK_NOFOLLOW) else { break }
+        if std.sys.stat_meta(raw).file_id() != .Some(one.id) { break }
+        if (try dir.unlink_at(one.leaf, std.os.AT_REMOVEDIR)) is .Err(_) { break }
+    }
+}
+
+priv fn create_destination(path: str, parents: bool, mut created: Vec<MadeParent>) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { BsapError }
+{
+    let leaf = std.path.file_name(path) ?? ""
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        fail .Usage { why: "`$path` needs a new worktree name" }
+    }
+    let up = std.path.parent(path) ?? ""
+    let folder = if up.is_empty() { "." } else { up.clone() }
+    let missing: Vec<str> = []
+    loop {
+        match try std.sys.Fs.lstat(folder) {
+            .Ok(info) => {
+                if !(info.kind is .Dir) && !(info.kind is .Symlink) { fail .Usage { why: "parent `$folder` is not a directory" } }
+                break
+            },
+            .Err(std.sys.IoError { path: _, kind }) => {
+                if !(kind is .NotFound) { fail .Usage { why: "cannot inspect parent `$folder`: ${kind.message()}" } }
+                if !parents { fail .Usage { why: "parent `$up` does not exist. Use --parents (-p) to create it." } }
+                let name = std.path.file_name(folder) ?? ""
+                if name.is_empty() || name == "." || name == ".." { fail .Usage { why: "ambiguous missing parent `$folder`" } }
+                missing.push(name)
+                let next = std.path.parent(folder) ?? ""
+                folder = if next.is_empty() { "." } else { next }
+            },
+        }
+    }
+    let at = std.sys.Fs.resolve(folder) catch { _ => fail .Usage { why: "cannot resolve parent `$folder`" } }
+    // Resolve existing aliases (including macOS /tmp) once. Descend only through real directories.
+    let dir = open_folder(at) catch { _ => fail .Usage { why: "parent `$folder` is not an accessible directory" } }
+    defer std.os.DirFd.close_quiet(move dir)
+    while !missing.is_empty() {
+        let name = missing.pop() ?? ""
+        let made = try dir.mkdir_at_bytes(name, 493u32)
+        if made is .Err(std.os.Errno { code }) && code != std.os.EEXIST {
+            fail .Io { step: "create parent", path: "$at/$name", why: "system error $code" }
+        }
+        let child = dir.open_dir_at_nofollow(name) catch { _ => fail .Usage { why: "unsafe parent `$at/$name`" } }
+        if made is .Ok(_) {
+            if (try child.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(raw) && std.sys.stat_meta(raw).file_id() is .Some(id) {
+                created.push(MadeParent { folder: at.clone(), leaf: name.clone(), id })
+            }
+        }
+        std.os.DirFd.close_quiet(move dir)
+        dir = move child
+        at = std.path.join(at, name)
+    }
+    let to = std.path.join(at, leaf)
+    if present(to) { fail .DestExists { path: path.clone() } }
+    to
+}

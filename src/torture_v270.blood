@@ -1,0 +1,84 @@
+namespace bsap
+
+priv fn check_create_preflight(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
+    let repo = lab.sample("preflight", 3)?
+    let parent = "${lab.root}/new"
+    let dest = "$parent/deep/tree"
+    let missing = read_json<ErrorReport>(lab.bsap(["create", repo.clone(), dest.clone()], 2)?)?
+    need(missing.message.contains("--parents") && !present(parent), "missing parent hint or unexpected mkdir")?
+    let _ = lab.g(repo, ["branch", "idle"])?
+    for (flag, name, status, reason) in [
+        ("--branch", "main", 4u8, "checked out"), ("--branch", "idle", 4u8, "already exists"),
+        ("--branch", "idle/child", 4u8, "conflicts"), ("--branch", "bad..name", 2u8, "valid"),
+        ("--from", "not-a-ref", 1u8, "not-a-ref"),
+    ] {
+        // A late refusal would be killed by the staging tripwire.
+        let r = lab.start(lab.command(["create", repo.clone(), dest.clone(), "--parents", flag.clone(), name.clone(), "--json"], "staging"))?
+        need(r.status == (std.sys.Exit.Code { code: status }) && read_json<ErrorReport>(r.out)?.message.contains(reason), "late or wrong refusal for $name: ${r.out}")?
+        need(!present(parent), "preflight left a parent for $name")?
+    }
+    let _ = lab.bsap(["create", repo.clone(), dest.clone(), "-p", "--parents"], 2)?
+    put("$repo/run", "executable\n")?
+    let _ = Lab.tool(lab, "chmod", ["755", "$repo/run"])?
+    lab.commit(repo)?
+    put("$repo/deps/tool", "tool\n")?
+    let _ = Lab.tool(lab, "chmod", ["755", "$repo/deps/tool"])?
+    let raw = lab.start(lab.command(["create", repo.clone(), dest.clone(), "-p", "--progress", "--include", "deps", "--json"], ""))?
+    need(raw.status == (std.sys.Exit.Code { code: 0 }) && raw.err.contains("verifying"), "missing progress or failed create: ${raw.out}")?
+    let r = read_json<CreateReport>(raw.out)?
+    need(r.root_identity.source == repo && r.root_identity.destination == dest, "wrong canonical roots")?
+    need(r.files_verified == 5 && r.file_count_matched && r.executable_modes_matched, "wrong post-clone verification")?
+    need(r.bytes_logical == 37 && r.cow_saved_bytes == r.bytes_logical, "wrong byte counts: ${r.bytes_logical}")?
+    need(r.copy_mode == (if std.os.target() is .Linux { "ficlone_cow" } else { "apfs_cow" }), "wrong copy mode")?
+    for name in ["run", "deps/tool"] {
+        let stat = std.sys.Fs.lstat("$dest/$name") catch { _ => fail Flaw { why: "missing $name" } }
+        need((stat.mode.to_u32() & 73) == 73, "missing execute bits on $name")?
+    }
+    let other = "${lab.root}/other/deep/work"
+    let _ = lab.bsap(["create", repo, other.clone(), "--parents"], 0)?
+    lab.is_clean(other)?
+    "5 early refusals, both parent flags, 5 files and execute bits verified"
+}
+
+priv fn check_active_list(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } fails { Flaw } {
+    let repo = lab.sample("active", 1)?
+    let root = lab.root.clone()
+    for name in ["red", "redder", "gone", "dead"] {
+        let _ = lab.g(repo, ["worktree", "add", "-b", "lane/$name", "$root/$name"])?
+        if name == "red" || name == "dead" { let _ = lab.g(repo, ["worktree", "lock", "$root/$name"])? }
+        if name == "gone" || name == "dead" { move_to("$root/$name", "$root/old-$name")? }
+    }
+    let args: Vec<str> = ["list", repo.clone(), "--active-only", "--branch", "lane/*", "--locked", "--compact"]
+    let r = read_json<ListReport>(lab.bsap(args, 0)?)?
+    need(r.total == 2 && r.shown == 1 && r.skipped_stale == 1 && r.coverage.scanned == 5 && r.coverage.excluded == 4, "locked coverage")?
+    let w = r.worktrees[0]
+    need(w.is_active && w.is_locked && !w.is_main && !w.is_prunable && w.mtime_ts is .Some(_) && w.canonical_path == "$root/red", "authority fields")?
+    let compact = lab.start(lab.command(args, ""))?
+    need(compact.out.lines().len() == 1 && compact.out.contains("lane/red") && compact.err.is_empty(), "invalid compact view")?
+    let lane = read_json<ListReport>(lab.bsap(["list", repo.clone(), "--lane", "red"], 0)?)?
+    need(lane.shown == 1 && lane.worktrees[0].branch == "lane/red", "lane prefix collision")?
+    let all = read_json<ListReport>(lab.bsap(["list", repo.clone(), "--active-only", "--limit", "1"], 0)?)?
+    need(all.total == 5 && all.shown == 1 && all.skipped_stale == 2 && all.coverage.omitted == 2 && all.worktrees[0].is_main, "stale after limit")?
+    let stale = read_json<ListReport>(lab.bsap(["list", repo.clone(), "--unlocked", "--stale"], 0)?)?
+    need(stale.shown == 1 && stale.worktrees[0].is_prunable && !stale.worktrees[0].is_active, "prunable entry lost")?
+    let _ = lab.bsap(["list", repo.clone(), "--locked", "--unlocked"], 2)?
+    let _ = lab.bsap(["list", repo, "--active-only", "--stale"], 2)?
+    for cmd in ["create", "list", "remove", "doctor", "torture-check"] {
+        let help = lab.start(lab.command([cmd.clone(), "--help"], ""))?
+        need(help.status == (std.sys.Exit.Code { code: 0 }) && help.out.contains("bsap $cmd") && help.out.contains("APFS") && help.out.contains("ext4"), "help for $cmd")?
+    }
+    "5 worktrees including prunable and locked missing, active counts, compact view and scoped help"
+}
+
+test "post-clone verification rejects a changed mode, missing file or extra file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsap-verify")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let entries: Vec<Tracked> = [Tracked { path: "run", oid: "", mode: "100755" }]
+        assert (try verify_files(root, entries, [])) is .Err(_)
+        put("$root/run", "plain")?
+        assert (try verify_files(root, entries, [])) is .Err(_)
+        assert (try verify_files(root, [], [])) is .Err(_)
+    }
+}

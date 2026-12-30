@@ -134,7 +134,7 @@ pub struct WarmAsk {
 
 /// Fills the pool up to `count` spares matching HEAD, repository rules, includes and allowed files.
 pub fn warm(g: Git, repo: Repo, ask: WarmAsk) -> WarmReport
-    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { BsapError }
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { BsapError }
 {
     let start = std.perf.now_ns()
     let patterns = repo_patterns(repo.top)?

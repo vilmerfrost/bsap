@@ -19,6 +19,7 @@ priv fn telemetry_command(args: Vec<str>) -> str {
         "create" => "create",
         "remove" => "remove",
         "list" => "list",
+        "doctor" => "doctor",
         "pool" => "pool",
         "clone" => "clone",
         "torture-check" => "torture-check",

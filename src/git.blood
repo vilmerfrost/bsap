@@ -168,6 +168,12 @@ pub fn index_entries(g: Git, dir: str) -> Vec<Tracked> needs { std.sys.Process }
 
 @derive(std.Json)
 pub struct WorktreeRow {
+    pub canonical_path: str = "",
+    pub is_main: bool = false,
+    pub is_locked: bool = false,
+    pub is_prunable: bool = false,
+    pub is_active: bool = false,
+    pub mtime_ts: Option<i64> = .None,
     pub path: str,
     pub head: str,
     pub branch: str,
@@ -198,7 +204,7 @@ pub fn worktree_rows(g: Git, dir: str) -> Vec<WorktreeRow> needs { std.sys.Proce
         if part.starts_with("branch refs/heads/") { rows[last].branch = part[18..part.len()].clone() }
         if part == "locked" || part.starts_with("locked ") { rows[last].locked = true }
         if part == "locked $SPARE_REASON" { rows[last].kind = "spare"; rows[last].managed = true }
-        if part == "prunable" || part.starts_with("prunable ") { rows[last].missing = true; rows[last].stale = true }
+        if part == "prunable" || part.starts_with("prunable ") { rows[last].is_prunable = true; rows[last].stale = true }
     }
     rows
 }

@@ -69,10 +69,11 @@ priv fn inspect_directory(dir: std.os.DirFd, root: str, prefix: str, rules: Copy
                 if !inspect_directory(child, root, rel, rules, trusted, staged, mut count)? { return false }
             },
             8 => {
-                if staged {
+                if staged || rules.options.into_worktree {
                     let info = std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
                     if !(info.kind is .File) { return false }
-                    count.file(true, info.len)
+                    if staged { count.file(true, info.len) }
+                    else { count.included.push((rel, info.mode.to_u32() & 73)) }
                 }
             },
             10 => {
@@ -103,13 +104,14 @@ priv fn directory_copy(from: str, dest: str, prefix: str, rules: CopyFilter, tru
 {
     // A bulk walk cannot check inode identities against the queue of fenced aliases.
     if !(std.os.target() is .MacOs) || !rules.options.skip.is_empty() || !rules.options.allow.is_empty() || !one_volume(from, std.path.parent(dest) ?? ".") { return .None }
-    if !trusted && !(inspect_tree(from, prefix, rules, false, false, mut CopyCount {}) ?? false) { return .None }
+    let source = CopyCount {}
+    if !trusted && !(inspect_tree(from, prefix, rules, false, false, mut source) ?? false) { return .None }
     if present(dest) { return .None }
     let result = try bcow.clone_dir_fast(from, dest, false)
     // Only a native clone preserves links. Discard partial walks and reapply all
     // filtering and fallback rules on pinned descriptors when cloning fails.
     if result is .Ok(.Native) {
-        let count = CopyCount { directory_clone: true, bytes_measured: !trusted }
+        let count = CopyCount { included: move source.included, directory_clone: true, bytes_measured: !trusted }
         if inspect_tree(dest, prefix, rules, trusted, true, mut count) ?? false { return .Some(count) }
     }
     if !(result is .Err(.AlreadyExists)) && present(dest) { wipe(dest)? }

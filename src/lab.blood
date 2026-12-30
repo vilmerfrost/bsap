@@ -159,7 +159,7 @@ pub linear struct Volume { priv mount: str, priv attached: bool }
 
 pub fn Volume.path(v: Volume) -> str { v.mount.clone() }
 
-priv fn Lab.tool(lab: Lab, program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Flaw } {
+pub fn Lab.tool(lab: Lab, program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Flaw } {
     let cmd = std.sys.command(program)
     for arg in args { cmd.args.push(arg.clone()) }
     cmd.timeout_ns = WATCHDOG_S * 1_000_000_000
