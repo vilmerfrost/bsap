@@ -1,6 +1,6 @@
 namespace bsap
 
-// `bsap torture-check`: twenty-eight ways to break a worktree tool. A check that cannot run here fails; it never
+// `bsap torture-check`: thirty-four ways to break a worktree tool. A check that cannot run here fails; it never
 // counts as passed.
 
 /// Made up, and searched for in every copy that must not hold a secret.
@@ -12,7 +12,7 @@ pub struct CheckRow { pub number: u64, pub name: str, pub passed: bool, pub deta
 @derive(std.Json)
 pub struct TortureReport { pub ok: bool, pub passed: u64, pub total: u64, pub checks: Vec<CheckRow> }
 
-const NAMES: [str; 28] = [
+const NAMES: [str; 34] = [
     "native copy-on-write clones",
     "strict mode never fakes a clone",
     "edits stay on their side",
@@ -41,6 +41,12 @@ const NAMES: [str; 28] = [
     "temporary checkout expiry",
     "merged branch deletion",
     "snapshot and shared cache isolation",
+    "case aliases and rebase branches",
+    "bare symbolic HEAD",
+    "relocatable venv interpreter links",
+    "failed interpreter startup",
+    "mixed expiry decisions",
+    "nested worktree survives forced expiry",
 ]
 
 priv fn check_native(lab: Lab) -> str needs { std.sys.Fs, std.sys.Process } fails { Flaw } {
@@ -624,6 +630,12 @@ priv fn run_check(lab: Lab, number: u64) -> str needs { std.sys.Fs, std.sys.Proc
         26 => check_expiry(lab)?,
         27 => check_deletion(lab)?,
         28 => check_snapshots(lab)?,
+        29 => check_aliases(lab)?,
+        30 => check_bare_head(lab)?,
+        31 => check_venv_links(lab)?,
+        32 => check_venv_failure(lab)?,
+        33 => check_mixed_expiry(lab)?,
+        34 => check_nested_expiry(lab)?,
         _ => fail Flaw { why: "there is no check $number" },
     }
 }

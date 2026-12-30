@@ -19,8 +19,7 @@ priv fn python_marker(config: str) -> (str, str) fails { BsapError } {
     (home, "3.${numbers[1]}")
 }
 
-// Never execute a program supplied by the source. Compare it with the local
-// versioned interpreter, then materialize an independent binary for external links.
+// Compare the venv interpreter with the versioned home binary before probing.
 priv fn interpreter(root: str) -> str needs { std.sys.Fs } fails { BsapError } {
     let file = bsafe.pinned.read_file_safe(policy([]), root, "pyvenv.cfg", 65536) catch { _ => fail venv_error() }
     if file.rel != "pyvenv.cfg" { fail venv_error() }
@@ -75,7 +74,12 @@ priv fn scan_cache(root: str, prefix: str, binary: str, rules: CopyFilter) -> Ca
                 },
                 .Symlink => {
                     let text = std.sys.Fs.read_link(path) catch { _ => fail verification_error(name, "cache link changed") }
-                    if !binary.is_empty() && rel.starts_with("bin/python") && (std.sys.Fs.resolve(path) ?? "") == binary {
+                    let interpreter_link = part == "bin/" && (item.name.starts_with("python") || item.name == "𝜋thon")
+                    if !binary.is_empty() && interpreter_link && (std.sys.Fs.resolve(path) ?? "") == binary {
+                        // Preserve sibling chains and external absolute links. A relative
+                        // path out of bin may point elsewhere after staging or publication.
+                        let stable = !text.contains("/") || (text.starts_with("/") && !text.starts_with("$root/"))
+                        scan.links.push((rel.clone(), if stable { text } else { binary.clone() }))
                         scan.binaries.push(rel.clone())
                     } else if judge_link(root, rel, text, rules) is .Keep {
                         scan.links.push((rel.clone(), text))
@@ -88,24 +92,23 @@ priv fn scan_cache(root: str, prefix: str, binary: str, rules: CopyFilter) -> Ca
     scan
 }
 
-priv fn copy_interpreter(src: str, dest: str, fallback: bool, prefix: str, rel: str, mut count: CopyCount)
-    needs { std.os.Libc, bcow.CowSys, std.sys.Fs } fails { BsapError }
-{
-    let file = std.sys.Fs.open(src, .ReadNonBlockNoFollow) catch { _ => fail venv_error() }
-    defer std.sys.Fs.close_quiet(move file)
-    let info = std.sys.Fs.stat_fd(file) catch { _ => fail venv_error() }
-    if !(info.kind is .File) { fail venv_error() }
-    let native = try {
-        let dir = open_folder("$dest/bin")?
-        defer std.os.DirFd.close_quiet(move dir)
-        clone_leaf(file, dir, std.path.file_name(rel) ?? "", info.mode.to_u32(), fallback, mut std.bytes.Bytes.new())?
-    } catch { _ => fail venv_error() }
-    count.file(native, info.len)
-    count.included.push(("$prefix/$rel", info.mode.to_u32() & 73))
+// Check dynamic loading before publication. Disable site hooks, bytecode,
+// user paths and environment overrides during the bounded startup probe.
+priv fn probe_interpreter(dest: str) needs { std.sys.Process } fails { BsapError } {
+    let cmd = std.sys.command("$dest/bin/python")
+    cmd.args = ["-I", "-S", "-B", "-c", "import sys"]
+    cmd.env = .Some([])
+    cmd.cwd = dest.clone()
+    cmd.timeout_ns = 5_000_000_000
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = std.sys.Process.run(cmd) catch {
+        _ => fail .BadDest { why: "--share-venv: cloned bin/python failed to start" }
+    }
 }
 
 priv fn share_directory(repo: Repo, tree: str, asked: str, venv: bool, fallback: bool, mut count: CopyCount) -> str
-    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.tasks.Tasks } fails { BsapError }
+    needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.tasks.Tasks, std.sys.Process } fails { BsapError }
 {
     let absolute = asked.starts_with("/")
     let prefix = if absolute { std.path.file_name(asked) ?? "" } else { asked.clone() }
@@ -128,6 +131,10 @@ priv fn share_directory(repo: Repo, tree: str, asked: str, venv: bool, fallback:
     }
     if (try std.sys.Fs.lstat(dest)) is .Ok(_) { fail .DestExists { path: prefix.clone() } }
     let binary = if venv { interpreter(root)? } else { "" }
+    // A source checkout must not nominate its own executable as the installation.
+    if venv && (binary.starts_with("$root/") || binary.starts_with("${repo.top}/") || binary.starts_with("${repo.common}/")) {
+        fail venv_error()
+    }
     let rules = CopyRules { into_worktree: true }.prepare()
     let scan = scan_cache(root, prefix, binary, rules)?
     let got = try { bcow.clone_cache_isolated(root, dest)? } catch { e => fail cow_failure(e, prefix) }
@@ -139,13 +146,16 @@ priv fn share_directory(repo: Repo, tree: str, asked: str, venv: bool, fallback:
         count.included.push((name.clone(), bits))
     }
     for (rel, text) in scan.links {
-        std.sys.Fs.symlink(text, "$dest/$rel") catch { _ => fail verification_error(rel, "cannot restore internal link") }
+        std.sys.Fs.symlink(text, "$dest/$rel") catch { _ => fail verification_error(rel, "cannot restore cache link") }
         count.links_created += 1
     }
-    for rel in scan.binaries {
-        copy_interpreter(binary, dest, fallback, prefix, rel, mut count)?
+    if venv {
+        for rel in scan.binaries {
+            if (std.sys.Fs.resolve("$dest/$rel") ?? "") != binary { fail venv_error() }
+        }
+        if interpreter(dest)? != binary { fail venv_error() }
+        probe_interpreter(dest)?
     }
-    if venv && interpreter(dest)? != binary { fail venv_error() }
     prefix
 }
 

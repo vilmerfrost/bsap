@@ -4,7 +4,7 @@
 
 Start with `bsap list . --json`. Use `bsap --version` to check the installed build and `bsap list --help` for syntax. In managed repositories follow the local runner and approval rules. In other repositories, run the CLI directly. A missing command exits 2.
 
-Use `bsap pool status . --json` before claiming a spare. Exit 3 means no spare matches HEAD, `.bsapallow` and the requested includes, 4 means refusal and 5 means the volume cannot clone. Choose `--allow-fallback` only when a byte copy is acceptable.
+Use `bsap pool status . --json` before claiming a spare. Exit 3 means no spare matches HEAD, `.bsapallow` and the requested includes, 4 means refusal, 5 means the volume cannot clone and 124 means a `run` timeout. Choose `--allow-fallback` only when a byte copy is acceptable.
 
 Use plain `bsap clone` for a checked copy. Reserve `--trust-cache` for a dependency cache you have already checked for secrets.
 
@@ -44,7 +44,7 @@ A merged linked branch has a tip reachable from the primary HEAD, including a ba
 > `bcow` and `bsafe`. Its license is in [LICENSE](LICENSE), the notice of `sap` in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
 
 Git worktrees and folder copies that share their disk blocks with the original until one side changes. Pure Blood
-`0.0.28`; no Python. macOS (APFS `clonefile`) and Linux (`FICLONE`).
+`0.0.28`. Only `--share-venv` and its torture checks need Python. macOS (APFS `clonefile`) and Linux (`FICLONE`).
 
 ```sh
 bsap create . ../fix-login --branch fix/login --include node_modules
@@ -96,17 +96,22 @@ bsap prune-expired .
 ```
 
 Durations use a positive integer followed by `ms`, `s`, `m`, `h` or `d`.
-`run` passes arguments after `--` directly to the child. Both streams are inherited.
+`run` passes arguments after `--` directly to the child. It closes child stdin and inherits stdout and stderr.
+A missing working directory exits 4. Otherwise `run` returns the child status.
 A timeout exits 124. With `--json`, a receipt follows any child stdout. Use a quiet command for a single JSON record.
 Use `--handle` on worktree, pool, clone and doctor commands for a compact bsafe envelope.
 
 A TTL stores `created_epoch_ms` and `expires_epoch_ms` in the worktree registration's `bsap.json`.
 List reports `ttl_remaining` in milliseconds (null without a TTL) and `expired`.
-Pruning is explicit. It skips locked, missing, permanent and main checkouts. Changes, including ignored files,
-stop removal unless you use `--force`. Pruning keeps the branch.
+Pruning is explicit. It skips locked, missing, permanent and main checkouts. Pruning keeps each branch.
+A dry run exits 0 and separates `would_remove` from `would_refuse`. Live pruning processes every candidate.
+It lists `removed` and `refused`, explains refusals in `diagnostics` and exits 4 if any path was refused.
+Local changes, including ignored files, require `--force`. Even with force, a registered worktree inside
+an expired checkout prevents removal of its parent. The diagnostic names the nested path.
 `remove --delete-branch` requires the local tip to be reachable from the primary HEAD.
-`--force` permits discarding changes and unmerged commits. It never authorizes deleting main, master,
-a detached HEAD or a branch in another checkout. A moved tip survives.
+`--force` permits discarding changes and unmerged commits. Protection ignores case and covers `main`, `master`,
+`HEAD`, the primary HEAD target (including bare repositories) and branches checked out or being rebased elsewhere.
+A detached HEAD is refused. A moved tip survives.
 
 ## Reusable snapshots and shared directories
 
@@ -129,7 +134,12 @@ Relative paths start at the repository root and keep their layout. Absolute path
 in the checkout. Use fresh destinations and quiet sources. Fenced entries, hard links and escaping cache links
 are refused. Regular files get isolated copies. Use `--allow-fallback` for volumes without native CoW.
 `--share-venv DIR` checks the Python 3 version in `pyvenv.cfg` against the versioned interpreter in its
-`home` directory and compares `bin/python` with that binary. An `executable` marker must resolve to the same interpreter. External interpreter links become private copies.
+`home` directory and compares `bin/python` with that binary. An `executable` marker must resolve to the same interpreter. Use a trusted environment.
+The versioned interpreter must live outside the source checkout, its Git metadata and the venv.
+Verified `bin/python*` links and the Python 3.14 `bin/𝜋thon` alias use the installed interpreter so its relative libraries load.
+Treat that shared interpreter as read-only. Files such as `pyvenv.cfg` and packages under `site-packages` are private.
+Before publication, bsap starts the cloned `bin/python` with `-I -S -B -c "import sys"`.
+A failed start or a five-second timeout discards the staged checkout and exits 4.
 Use the checkout's `bin/python` directly. Activation scripts and entry points can still contain absolute source paths.
 
 ## Commands
@@ -151,7 +161,7 @@ Every command takes `--json`. An unknown option is an error.
 | `pool gc <repo> [--max-age-hours N]` | Removes what crashed runs left and spares of that age (default 168 hours) |
 | `clone <src> <dst> [--trust-cache] [--skip GLOB]... [--allow PATH]...` | Clones a folder without Git |
 | `doctor [directory]` | Check Git, native cloning, snapshot health, expired worktrees and stale registrations |
-| `torture-check [--all] [--only N]` | The 28 checks below |
+| `torture-check [--all] [--only N]` | The 34 checks below |
 
 `create`, `pool warm` and `clone` also take `--allow-fallback` and `--keep-external-links`. The spare commands (`warm`, `claim`, `status`, `gc`) take
 `--pool-dir`; the default is `bsap-pool` in the shared `.git` folder.
@@ -159,13 +169,14 @@ Every command takes `--json`. An unknown option is an error.
 | Exit status | Meaning |
 |---|---|
 | 0 | Done |
-| 1 | Failed: git, a missing path, a system error |
+| 1 | Git or system failure, or a missing input path outside `run` |
 | 2 | Wrong usage |
 | 3 | No spare matching `HEAD`, `.bsapallow` and the requested includes |
-| 4 | Refused: the destination exists, a secret or a folder of secrets was named, the branch is taken, another volume |
+| 4 | Refusal, including a missing `run` directory, failed venv probe or partial prune |
 | 5 | No copy-on-write here |
+| 124 | `run` exceeded its timeout |
 
-With `--json` every error includes `{"ok":false,"error":"<code>","message":"...","exit":N}` on standard output.
+With `--json` command errors before child execution include `{"ok":false,"error":"<code>","message":"...","exit":N}` on standard output.
 
 `create --json` reports `files_cloned_cow`, `files_copied_fallback`, `files_written_by_git`, `secrets_skipped`, `elapsed_ms`,
 `cow_supported`, `worktree_path`, `branch` and `base`, and names up to 50 skipped secrets and refused links.
@@ -215,7 +226,7 @@ A successful claim also reports `pool_dir`, `worktree_path`, `branch`, `base` an
   in the worktree: `git update-index --no-skip-worktree -- PATH && git checkout -- PATH`.
 - **Symbolic links** in includes and `clone` are kept when they are relative and stay inside. Links that lead outside are left
   out and counted in `links_refused`. `--keep-external-links` keeps absolute ones, except those that lead back into the source
-  or to a secret. A Python `.venv` needs this for its interpreter, and its scripts still name the old folder.
+  or to a secret. For a Python `.venv`, prefer `--share-venv` to check interpreter links and startup.
 - **Submodules** stay empty and are reported. Sparse checkouts stay sparse. The plan skips source index entries marked
   `skip-worktree` and checks destination rules when Git supports `sparse-checkout check-rules`. Counts exclude clones removed by reapply.
 - **Read-only includes** retain directory permissions. Use `bsap remove <worktree> --force` to remove them and discard changes.
@@ -348,7 +359,7 @@ saves disk space, and the pool saves the waiting. On an APFS volume of its own a
 `./bsap torture-check --all` runs the built program against real repositories, processes and disk images. A check that
 cannot run counts as failed. On Linux, set `TMPDIR` to a directory on a quiet, dedicated filesystem
 with reflinks enabled, such as Btrfs or XFS. The disk check compares volume-wide `df` readings, so
-other writes can distort the result. The refusal and fallback checks also need writable `/dev/shm`.
+other writes can distort the result. Checks 28 and 31 need `python3` with `venv`. The refusal and fallback checks also need writable `/dev/shm`.
 
 1. Native clones, no byte copies
 2. Strict mode on a volume without clones
@@ -379,6 +390,12 @@ other writes can distort the result. The refusal and fallback checks also need w
 26. Expiry filters, dry run, dirty refusal, clean pruning and stale registrations
 27. Merged, unmerged, protected and multiply checked out branches
 28. Cold miss, warm hit, in-place mutation isolation, incompatible venv and snapshot expiry
+29. Mixed-case protected, active and rebasing branch names
+30. Bare repository with a symbolic HEAD pointing to trunk
+31. Real Python venv links, checkout prefixes and isolated package writes
+32. Interpreter startup failure and cleanup before publication
+33. Mixed clean and dirty expiry decisions in previews, JSON, text and handles
+34. Nested checkout and unsaved data preserved during forced expiry
 
 ## Dependencies
 

@@ -3,19 +3,22 @@
 ## Temporary worktrees and snapshots
 
 Use `bsap run DEST --timeout 2m -- CMD ARGS` to inherit both output streams and the child exit code.
-Keep every argument after `--` literal. A timeout exits 124. A JSON receipt follows child stdout.
+Keep every argument after `--` literal. Close child stdin. A missing directory exits 4 and a timeout exits 124. A JSON receipt follows child stdout.
 Store `--ttl` creation and expiry in the registration's `bsap.json` in epoch milliseconds.
 Filter `list --expired-only` before the limit. Use `prune-expired --dry-run` before deletion.
-Skip main, spares, stale and locked rows. Refuse dirty trees unless forced.
+Skip main, spares, stale and locked rows. Refuse dirty trees unless forced. Always protect nested registrations.
+Preview `would_remove` and `would_refuse` separately. Report all `removed` and `refused` paths and exit 4 on live refusals.
 For `remove --delete-branch`, hold the branch lock, check ancestry against the primary HEAD,
-protect main, master, HEAD and other checkouts even with force, then delete only the verified tip.
+then delete only the verified tip. Always protect main, master, HEAD, the primary symbolic HEAD target
+(including bare repositories), other checkouts and rebase head names. Compare all these names without regard to case.
 
 Keep reusable `pool seed`, `pool status` and `pool prune` snapshots separate from single-use spares.
 Key acquisition by commit and parsed rules. Restore only approved paths and keep Git refresh and execute checks.
 `create --from-pool` falls back to the normal checkout. For `--share-cache` and `--share-venv`,
-require isolated copies before publication. Compare the versioned interpreter without running it.
+isolate mutable files before publication. Keep validated bin/python links to a trusted external installation.
+Probe the staged interpreter with isolated startup and no site hooks. Discard the checkout on startup failure.
 Use `--handle` for compact bsafe receipts. Doctor reports pool health, expiry and stale registrations.
-Checks 25–28 cover these paths and report cold and warm times.
+Checks 25–34 cover these paths and report cold and warm times. Checks 28 and 31 need python3 with venv.
 
 Build with Blood 0.0.28. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
@@ -65,7 +68,7 @@ A merged linked branch has a tip reachable from the primary HEAD, including a ba
 1. **Rule #1:** run `blood guide`, `blood guide std`, `blood guide packages`, `blood guide list` and `blood show <symbol>` before you write
    Blood code. Never guess Rust or Zig syntax.
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, `provide { std.sys.Host }` in `main.blood` and tests only, functions of 450 lines or less.
-3. Gate: `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test`, a release build, `./bsap torture-check --all` (`28/28`), then
+3. Gate: `blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test`, a release build, `./bsap torture-check --all` (`34/34`), then
    `bsynth scan --repo . --json`. No findings.
 4. Pin `bcow` at 0.3.0 and `bsafe` and `btelemetry` at 0.4.0. Grant `bcow` `.Fs`, `.Scheduler` and FFI. After a change of `rev` run `blood pkg update` and update README.md.
 5. [README.md](README.md) changes with the behavior, in the same commit.

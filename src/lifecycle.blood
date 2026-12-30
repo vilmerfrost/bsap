@@ -63,7 +63,37 @@ priv fn run_child(raw: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.
 }
 
 priv fn protected_branch(name: str) -> bool {
-    name.is_empty() || name == "main" || name == "master" || name == "HEAD"
+    let key = folded(name)
+    key.is_empty() || key == "main" || key == "master" || key == "head"
+}
+
+// Git omits a bare HEAD from porcelain and detaches HEAD during a rebase.
+// Check the registrations themselves, including those with missing checkouts.
+priv fn guard_branch(common: str, name: str) needs { std.sys.Fs } fails { BsapError } {
+    let target = "refs/heads/${folded(name)}"
+    let head = std.sys.Fs.read_text("$common/HEAD") catch { _ => fail .BadDest { why: "cannot read primary HEAD" } }
+    if head.starts_with("ref:") && folded(head[4..].trim()) == target {
+        fail .BadDest { why: "refusing to delete primary HEAD branch $name" }
+    }
+    let admins: Vec<str> = [common.clone()]
+    let registrations = "$common/worktrees"
+    if present(registrations) {
+        let listing = std.sys.Fs.list_lossless(registrations) catch { _ => fail .BadDest { why: "cannot inspect worktree registrations" } }
+        if !listing.invalid.is_empty() { fail .BadDest { why: "invalid worktree registration name" } }
+        for item in listing.entries {
+            if item.kind is .Dir { admins.push("$registrations/${item.name}") }
+        }
+    }
+    for admin in admins {
+        for state in ["rebase-merge", "rebase-apply"] {
+            let path = "$admin/$state/head-name"
+            let active = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { kind: .NotFound, .. } => continue,
+                _ => fail .BadDest { why: "cannot verify rebase branch at $path" },
+            }
+            if folded(active.trim()) == target { fail .BranchTaken { branch: name.clone(), why: "is being rebased" } }
+        }
+    }
 }
 
 priv fn delete_checkout(g: Git, path: str, force: bool) -> RemoveReport
@@ -78,11 +108,13 @@ priv fn delete_checkout(g: Git, path: str, force: bool) -> RemoveReport
         fail .BadDest { why: "refusing to delete a protected branch or detached HEAD" }
     }
     let name = branch[11..].clone()
+    guard_branch(repo.common, name)?
+    let key = folded(name)
     let refuse = BsapError.BranchTaken { branch: name.clone(), why: "is not uniquely checked out here" }
     let owned = false
     for row in rows {
-        if row.branch != name { continue }
-        if owned || row.kind != "worktree" || row.path != repo.top || row.head != repo.head { fail refuse.clone() }
+        if folded(row.branch) != key { continue }
+        if row.branch != name || owned || row.kind != "worktree" || row.path != repo.top || row.head != repo.head { fail refuse.clone() }
         owned = true
     }
     if !owned || g.ask(repo.top, ["symbolic-ref", "-q", branch.clone()])? is .Some(_) { fail refuse.clone() }
@@ -90,7 +122,8 @@ priv fn delete_checkout(g: Git, path: str, force: bool) -> RemoveReport
         fail .BadDest { why: "branch $name is not merged into the primary HEAD" }
     }
     let result = remove(g, path, force)?
-    for row in worktree_rows(g, repo.common)? { if row.branch == name { fail refuse.clone() } }
+    guard_branch(repo.common, name)?
+    for row in worktree_rows(g, repo.common)? { if folded(row.branch) == key { fail refuse.clone() } }
     // A concurrent commit must survive even a forced removal.
     let _ = g.run(repo.common, ["update-ref", "--no-deref", "-d", branch, repo.head.clone()])?
     result.branch_kept = ""
@@ -111,9 +144,59 @@ priv fn expiry(folder: str, now: u64, mut row: WorktreeRow) needs { std.sys.Fs }
 }
 
 @derive(std.Json)
-priv struct PruneReport { ok: bool, dry_run: bool, candidates: Vec<str>, removed: Vec<str> }
+priv struct PruneReport {
+    ok: bool, dry_run: bool, candidates: Vec<str>, removed: Vec<str>,
+    refused: Vec<str> = [], would_remove: Vec<str> = [], would_refuse: Vec<str> = [],
+    diagnostics: Vec<str> = [], exit: u8 = 0, error: str = "", message: str = "",
+}
 
-priv fn prune_expired(g: Git, rest: Vec<str>) -> (str, str)
+// Re-read all registrations for each decision. Locked, permanent and stale
+// children are still boundaries, even though they are not prune candidates.
+priv fn prune_one(g: Git, repo: Repo, path: str, now: u64, force: bool, dry: bool)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { BsapError }
+{
+    let current = Repo.open(g, path)?
+    if current.common != repo.common || current.top != path { fail .BadDest { why: "worktree changed before pruning" } }
+    let eligible = false
+    for row in move worktree_rows(g, repo.common)? {
+        if row.path == path {
+            checkout_state(repo, mut row, now)
+            eligible = row.expired && !row.stale && !row.locked && row.canonical_path == path
+        } else {
+            let other = std.sys.Fs.resolve(row.path) ?? row.path.clone()
+            if other.starts_with("$path/") || row.path.starts_with("$path/") {
+                fail .BadDest { why: "contains registered worktree ${row.path}" }
+            }
+        }
+    }
+    if !eligible { fail .BadDest { why: "registration or expiry changed before pruning" } }
+    if !force && !g.run(path, ["-c", "core.fileMode=true", "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none"])?.is_empty() {
+        fail .BadDest { why: "dirty expired worktree (use --force to discard changes)" }
+    }
+    if !dry { let _ = remove(g, path, force)? }
+}
+
+priv fn prune_batch(g: Git, repo: Repo, now: u64, force: bool, mut r: PruneReport)
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc }
+{
+    for path in r.candidates {
+        match try prune_one(g, repo, path, now, force, r.dry_run) {
+            .Ok(_) => if r.dry_run { r.would_remove.push(path.clone()) } else { r.removed.push(path.clone()) },
+            .Err(e) => {
+                r.diagnostics.push("$path: ${e.message()}")
+                if r.dry_run { r.would_refuse.push(path.clone()) } else { r.refused.push(path.clone()) }
+            },
+        }
+    }
+    if !r.refused.is_empty() {
+        r.ok = false
+        r.exit = 4
+        r.error = "prune_refused"
+        r.message = "refused ${r.refused.len()} expired worktrees"
+    }
+}
+
+priv fn prune_expired(g: Git, rest: Vec<str>) -> (str, str, u8)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc } fails { BsapError }
 {
     let a = Args.parse(rest, [], ["--dry-run", "--force", "--json"])?
@@ -126,24 +209,20 @@ priv fn prune_expired(g: Git, rest: Vec<str>) -> (str, str)
         if !row.expired || row.stale || row.locked || row.canonical_path != row.path { continue }
         r.candidates.push(row.path.clone())
     }
-    if !r.dry_run {
+    if r.dry_run {
+        prune_batch(g, repo, now, a.has("--force"), mut r)
+    } else {
         let lock = lock_branches(repo)?
         defer std.sys.Fs.Lock.release(move lock)
-        for path in r.candidates {
-            let current = Repo.open(g, path)?
-            if current.common != repo.common || current.top != path { fail .BadDest { why: "worktree changed before pruning" } }
-            let candidate = WorktreeRow { path: path.clone(), kind: "worktree", head: "", branch: "", managed: false, locked: false, missing: false }
-            checkout_state(repo, mut candidate, now)
-            if !candidate.expired { fail .BadDest { why: "expiry changed before pruning" } }
-            if !a.has("--force") && !g.run(path, ["-c", "core.fileMode=true", "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none"])?.is_empty() {
-                fail .BadDest { why: "dirty expired worktree $path (use --force to discard changes)" }
-            }
-            let _ = remove(g, path, a.has("--force"))?
-            r.removed.push(path.clone())
-        }
+        prune_batch(g, repo, now, a.has("--force"), mut r)
     }
-    let verb = if r.dry_run { "would remove" } else { "removed" }
-    (std.json.encode(r), "$verb ${r.candidates.len()} expired worktrees\n${std.text.join(r.candidates, "\n")}")
+    let text = if r.dry_run { "would remove ${r.would_remove.len()} expired worktrees" } else { "removed ${r.removed.len()} expired worktrees" }
+    for path in r.would_remove { text.push("\n$path") }
+    for path in r.removed { text.push("\n$path") }
+    let refusal = if r.dry_run { "would refuse" } else { "refused" }
+    text.push("\n$refusal ${r.diagnostics.len()} expired worktrees")
+    for line in r.diagnostics { text.push("\n$line") }
+    (std.json.encode(r), text, r.exit)
 }
 
 test "durations reject overflow and require units" {
@@ -153,6 +232,6 @@ test "durations reject overflow and require units" {
 }
 
 test "protected branch names match whole names" {
-    for name in ["main", "master", "HEAD", ""] { assert protected_branch(name) }
+    for name in ["main", "MAIN", "master", "MaStEr", "HEAD", "head", ""] { assert protected_branch(name) }
     assert !protected_branch("topic/main")
 }

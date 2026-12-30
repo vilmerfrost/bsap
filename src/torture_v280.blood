@@ -5,7 +5,7 @@ priv fn check_run(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } fails {
     let run = lab.start(lab.command(["run", dir.clone(), "--", "sh", "-c", "pwd; echo detail >&2; exit 37", "--json"], ""))?
     need(run.status == (std.sys.Exit.Code { code: 37 }) && run.out == "$dir\n" && run.err == "detail\n", "child output, cwd or exit status changed")?
     let missing = lab.start(lab.command(["run", "$dir/missing", "--", "true"], ""))?
-    need(missing.status != (std.sys.Exit.Code { code: 0 }), "missing directory accepted")?
+    need(missing.status == (std.sys.Exit.Code { code: 4 }), "missing directory accepted")?
     let timeout = lab.start(lab.command(["run", dir.clone(), "--timeout", "20ms", "--json", "--", "sleep", "2"], ""))?
     need(timeout.status == (std.sys.Exit.Code { code: 124 }) && read_json<RunReceipt>(timeout.out)?.timed_out, "timeout lost")?
     let handle = lab.start(lab.command(["run", dir, "--handle", "--", "true"], ""))?
@@ -67,14 +67,9 @@ priv fn check_snapshots(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } f
     let repo = lab.sample("snapshots", 8)?
     let first = "${lab.root}/first"
     let second = "${lab.root}/second"
-    let home = "${lab.root}/runtime"
-    put("$home/python3.12", "executable")?
-    let _ = lab.tool("chmod", ["755", "$home/python3.12"])?
     put("$repo/target/cache", "original")?
-    put("$repo/.venv/pyvenv.cfg", "home = $home\nversion = 3.12.1\n")?
+    let _ = lab.tool("python3", ["-m", "venv", "--without-pip", "--symlinks", "$repo/.venv"])?
     put("$repo/.venv/lib/value", "original")?
-    folder("$repo/.venv/bin")?
-    link("$home/python3.12", "$repo/.venv/bin/python")?
     let start = std.perf.now_ns()
     let cold = read_json<CreateReport>(lab.bsap(["create", repo.clone(), first.clone(), "--from-pool",
         "--share-cache", "target", "--share-venv", "$repo/.venv", "--allow-fallback"], 0)?)?
@@ -89,12 +84,12 @@ priv fn check_snapshots(lab: Lab) -> str needs { std.sys.Process, std.sys.Fs } f
         "--share-cache", "$repo/target", "--share-venv", ".venv", "--allow-fallback"], 0)?)?
     let warm_ms = ms_since(warm_start)
     need(warm.pool_hit && warm.shared.len() == 2, "snapshot missed")?
-    for path in ["target/cache", ".venv/lib/value", ".venv/bin/python", "src/part0/file0.txt"] {
+    for path in ["target/cache", ".venv/lib/value", ".venv/pyvenv.cfg", "src/part0/file0.txt"] {
         let before = get("$repo/$path")?
         scribble("$second/$path", "X")?
         need(get("$second/$path")? != before && get("$repo/$path")? == before && get("$first/$path")? == before, "write leaked from $path")?
     }
-    put("$repo/.venv/pyvenv.cfg", "home = $home\nversion = 3.11.0\n")?
+    put("$repo/.venv/pyvenv.cfg", "home = $repo/missing\nversion = 3.11.0\n")?
     let _ = lab.bsap(["create", repo.clone(), "${lab.root}/bad", "--share-venv", ".venv", "--allow-fallback"], 4)?
     need(!present("${lab.root}/bad"), "incompatible venv published")?
     let _ = lab.g(repo, ["commit", "--allow-empty", "-q", "-m", "different base"])?

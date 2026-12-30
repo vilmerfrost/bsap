@@ -11,7 +11,8 @@ Use for disposable copies with explicit file exclusions. Start with a read-only 
   bsap create <repo> <dest> [--parents|-p] [--progress] [--branch NAME] [--from REF] [--include PATH]...
               [--allow PATH]... [--keep-external-links] [--allow-fallback] [--json]
               [--ttl DUR] [--from-pool] [--share-cache DIR]... [--share-venv DIR] [--handle]
-      --from-pool tries the HEAD snapshot first. Each shared directory gets an isolated copy.
+      --from-pool tries the HEAD snapshot first. Shared files get isolated copies.
+      Only use --share-venv with a trusted Python installation. It preserves interpreter links and probes startup.
       --parents creates missing destination parents. --progress writes stages to stderr.
       Use a new branch name or --from REF for a detached checkout. Check bsap list for owners.
       Verify regular file counts and executable modes before publishing. JSON reports copy_mode and cow_saved_bytes.
@@ -19,12 +20,14 @@ Use for disposable copies with explicit file exclusions. Start with a read-only 
       with "secret" in their name. It never allows untracked files.
       Environment files and keys still need an explicit --allow PATH.
   bsap run <dest> [--timeout DUR] [--json|--handle] -- <cmd> [args...]
-      Inherit stdout and stderr. An optional receipt follows stdout. Timeout exits 124.
+      Close child stdin and inherit stdout and stderr. An optional receipt follows stdout.
+      A missing directory exits 4. Timeout exits 124.
   bsap prune-expired [repo] [--dry-run] [--force] [--json|--handle]
-      Only remove expired TTL checkouts. --force discards local changes.
+      Preview removals and refusals separately. Live pruning continues after refusals and exits 4 for any refusal.
+      --force discards local changes but preserves nested registered checkouts.
   bsap remove <worktree> [--delete-branch] [--force] [--json|--handle]
       Keep the branch by default. Deletion requires a merged branch unless forced.
-      Never delete main, master, HEAD or a branch checked out elsewhere.
+      Protect main, master, HEAD, the primary HEAD target and checked out or rebasing branches regardless of case.
   bsap doctor [directory] [--json]
       Check Git, snapshots, expired checkouts, stale registrations and native cloning. Use --allow-fallback if the probe fails.
   bsap list [repo] [--filter TEXT] [--branch TEXT] [--lane SLUG] [--stale|--active-only]
@@ -78,7 +81,7 @@ reports the volume probe. Pool status and claim show the original warm result
 By default .env, *.pem and credentials.json are left out. --allow PATH lets one file
 through, by its exact path below the source: --allow talk/slides.key
 Use --handle for a compact bsafe receipt. Durations use positive integers with ms, s, m, h or d.
-Exit status: 0 done, 1 failed, 2 usage, 3 pool empty, 4 refused, 5 no copy-on-write.
+Exit status: 0 done, 1 failed, 2 usage, 3 pool empty, 4 refused, 5 no copy-on-write, 124 run timeout.
 "#
 
 pub struct Args {
@@ -403,20 +406,21 @@ priv fn error_report(e: BsapError) -> ErrorReport {
     r
 }
 
-priv fn dispatch(g: Git, raw: Vec<str>) -> (str, str)
+priv fn dispatch(g: Git, raw: Vec<str>) -> (str, str, u8)
     needs { std.os.Libc, bcow.CowSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { BsapError }
 {
     let rest = raw.slice(1, raw.len())
-    match raw[0] {
+    let (data, text) = match raw[0] {
         "create" => run_create(g, rest)?,
         "remove" => run_remove(g, rest)?,
-        "prune-expired" => prune_expired(g, rest)?,
+        "prune-expired" => return prune_expired(g, rest)?,
         "list" => run_list(g, rest)?,
         "doctor" => run_doctor(g, rest)?,
         "pool" => run_pool(g, rest)?,
         "clone" => run_clone(g, rest)?,
         _ => fail .Usage { why: "unknown command `${raw[0]}`; see `bsap --help`" },
     }
+    (data, text, 0)
 }
 
 priv fn command_name(raw: Vec<str>) -> str {
@@ -547,9 +551,11 @@ pub fn run(raw: Vec<str>) -> u8
     if args.is_empty() { return report_error(raw, .Usage { why: "choose a command" })? }
     let json = args.contains("--json")
     match try dispatch(Git.load(), args) {
-        .Ok((data, text)) => {
-            if handle { std.sys.Stdio.write_out("${envelope(command_name(args), ".", data, true)}\n")? }
-            else if json || !text.is_empty() { std.sys.Stdio.write_out("${if json { data } else { text }}\n")? }; 0 },
+        .Ok((data, text, status)) => {
+            if handle { std.sys.Stdio.write_out("${envelope(command_name(args), ".", data, status == 0)}\n")? }
+            else if json || !text.is_empty() { std.sys.Stdio.write_out("${if json { data } else { text }}\n")? }
+            status
+        },
         .Err(e) => report_error(raw, e)?,
     }
 }
