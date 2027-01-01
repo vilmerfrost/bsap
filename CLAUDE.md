@@ -25,7 +25,7 @@ Checks 25–34 cover these paths and report cold and warm times. Checks 28 and 3
 Check 30 skips reftable only on Git without `--ref-format`. Check 31 needs default pip seeding.
 Check 34 verifies nested checkout protection during forced pruning and direct removal.
 
-Build with Blood 0.0.28. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
+Build with Blood 0.0.30. Check `bsap --version`, `bsap list --help` and `bsap list . --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
 On APFS, `clone` scans the source and checks the staged directory clone before publishing. Only `--trust-cache` skips scanning ordinary names. Check links even then. `--allow PATH`, `--skip GLOB` and Linux use the filtered per-file path. New APFS include directories use checked directory clones. Fall back for links or fenced names.
 Prepare one `bsafe.fence.CompiledFence` per operation. Keep literal skips in a set. Check skipped names and hard-link aliases without allowances.

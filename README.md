@@ -44,7 +44,7 @@ A merged linked branch has a tip reachable from the primary HEAD, including a ba
 > `bcow` and `bsafe`. Its license is in [LICENSE](LICENSE), the notice of `sap` in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
 
 Git worktrees and folder copies that share their disk blocks with the original until one side changes. Pure Blood
-`0.0.28`. Only `--share-venv` and its torture checks need Python. macOS (APFS `clonefile`) and Linux (`FICLONE`).
+`0.0.30`. Only `--share-venv` and its torture checks need Python. macOS (APFS `clonefile`) and Linux (`FICLONE`).
 
 ```sh
 bsap create . ../fix-login --branch fix/login --include node_modules
@@ -78,7 +78,7 @@ Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
 
 ## Build
 
-You need Blood `0.0.28`, a C11 compiler and Git 2.36 or newer. `bcow`, `bsafe` and `btelemetry` are Git dependencies at locked commits.
+You need Blood `0.0.30`, a C11 compiler and Git 2.36 or newer. `bcow`, `bsafe` and `btelemetry` are Git dependencies at locked commits.
 See [Dependencies](#dependencies).
 
 ```sh
